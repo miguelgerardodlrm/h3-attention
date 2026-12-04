@@ -20,6 +20,7 @@ No weights are modified. Fail-safe by design:
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -211,15 +212,18 @@ class NativeBiasPlanner:
         if self.video_seg is not None and self.audio_seg is None:
             pass  # layout always has both; defensive only
 
-        # 1) Reference boost (additive mode only).
-        if self.ref_strength > 0 and self.ref_mode == "additive":
+        # 1) Reference boost. "additive" adds the strength to the logits;
+        # "multiplicative" scales the attention probability of the reference
+        # keys by (1 + strength) before renormalization, i.e. adds log1p(strength).
+        if self.ref_strength > 0:
+            boost = (lambda x: x) if self.ref_mode == "additive" else math.log1p
             if self.video_seg is not None:
                 for r in self.ref_visual:
-                    T[self.video_seg, r] += self.ref_strength
-                    T[r, self.video_seg] += self.ref_strength * 0.5
+                    T[self.video_seg, r] += boost(self.ref_strength)
+                    T[r, self.video_seg] += boost(self.ref_strength * 0.5)
             if self.audio_seg is not None:
                 for r in self.ref_audio:
-                    T[self.audio_seg, r] += self.ref_strength * 0.8
+                    T[self.audio_seg, r] += boost(self.ref_strength * 0.8)
 
         # 3) Prompt adherence: targets -> text (audio attenuated 0.8x).
         if self.prompt_adherence > 0:

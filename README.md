@@ -191,6 +191,9 @@ If step 2 returns `404`, the pack did not load — fix the startup error first (
 | `adaptive_mode`      | bool    | False   | Automatically adjust parameters based on attention metrics           |
 
 Each mechanism can be independently enabled/disabled by setting its strength to 0.0.
+`reference_boost_mode` (Settings node) picks how the reference boost applies: `additive` adds the
+strength to the attention logits of reference tokens, `multiplicative` multiplies their attention
+probability by (1 + strength) before renormalization.
 
 ## Architecture
 

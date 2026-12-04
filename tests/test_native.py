@@ -15,6 +15,8 @@ These run WITHOUT ComfyUI installed: they reproduce the exact contract of
 * step/schedule update from sampler sigmas.
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -422,10 +424,19 @@ def test_reference_and_prompt_bias_cells():
     assert torch.allclose(rrows[:, 40:], torch.full((5, 60), 0.25))
 
 
-def test_reference_multiplicative_mode_is_inert():
+def test_reference_multiplicative_mode_scales_reference_probability():
     p = _planner(reference_strength=0.5, reference_boost_mode="multiplicative")
-    rows = p.rows(40, 45, torch.device("cpu"), torch.float32)
-    assert float(rows[:, 5:15].abs().max()) == 0.0
+    rows = p.rows(40, 45, torch.device("cpu"), torch.float32)  # video rows
+    assert torch.allclose(rows[:, 5:25], torch.full((5, 20), math.log(1.5)))
+    rrows = p.rows(5, 10, torch.device("cpu"), torch.float32)  # refA -> video
+    assert torch.allclose(rrows[:, 40:], torch.full((5, 60), math.log(1.25)))
+    arows = p.rows(30, 35, torch.device("cpu"), torch.float32)  # audio -> ref audio
+    assert torch.allclose(arows[:, 25:30], torch.full((5, 5), math.log(1.4)))
+
+    # Before renormalization every reference key gets 1.5x its probability.
+    logits = torch.randn(5, 100, generator=torch.Generator().manual_seed(0))
+    ratio = (logits + rows).softmax(-1) / logits.softmax(-1)
+    assert torch.allclose(ratio[:, 5:25] / ratio[:, :1], torch.full((5, 20), 1.5), atol=1e-5)
 
 
 def test_subject_separation_penalizes_cross_ref():
