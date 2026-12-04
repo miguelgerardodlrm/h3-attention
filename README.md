@@ -15,10 +15,11 @@ Two install paths exist:
 - **ComfyUI (native, the supported path)** — the **H3 Attention Controller** node chain-patches the
   transformer blocks of a ComfyUI `MODEL` (`patches_replace["dit"]`). This is what the example
   workflows use.
-- **Diffusers (experimental)** — `H3AttentionController.install()` replaces the attention processors
-  of a Diffusers transformer. Out of the box it **does not change the output**: the processors only
-  apply a bias once the packed sequence's token tags and position ids are given to the controller,
-  and nothing fills them during a pipeline call yet (see [Limitations](#limitations--risks)).
+- **Diffusers** — `install_controller_on_model(pipe)` (or `controller.install(transformer,
+  scheduler=...)`) wraps the attention processors of a Diffusers `MiniMaxH3Transformer3DModel`. A
+  forward hook reads the packed layout and the step of every call, and the blocks run the same biased
+  attention as in ComfyUI. Not yet run on the released weights (see
+  [Limitations](#limitations--risks)).
 
 ### Key Features
 
@@ -52,7 +53,7 @@ git clone https://github.com/miguelgerardodlrm/h3-attention.git
 git clone https://github.com/miguelgerardodlrm/h3-attention.git
 cd h3-attention
 pip install -e .              # core (torch)
-pip install -e ".[diffusers]" # + experimental Diffusers install path
+pip install -e ".[diffusers]" # + Diffusers install path (diffusers, transformers, accelerate)
 pip install -e ".[dev]"       # + pytest, ruff, mypy
 ```
 
@@ -222,12 +223,26 @@ wrapper first (no nesting). `ON_PREPARE_STATE` re-installs the patches before sa
 | **Sage / Flash attention**          | ⚠️ controlled blocks use chunked SDPA with the bias; Sage runs when inactive |
 | **BlockSparseAttention**            | ❌ overridden while active, and wrapped by the controller it trips Spectrum's preflight (`flow_wrapper_unreviewed`), which then computes every step; the workflows leave it out |
 
-### Diffusers Path (experimental)
+### Diffusers Path
 
-`H3AttentionController.install(transformer)` swaps each block's `attn.processor` for
-`H3ControlledAttnProcessor` (or wraps a Sol-attn `HyperFlowSolAttnProcessor`). The processors build
-the bias from `token_tags` / `position_ids` stored in `controller.state.reference_indices`; nothing
-stores them during a pipeline call, so the processors currently apply no bias.
+`controller.install(transformer, scheduler=pipe.scheduler)` wraps every block's `attn.processor` in
+an `H3ControlledAttnProcessor` and adds a forward pre-hook to the transformer. Per forward:
+
+1. The hook rebuilds the segments from `token_tags`, `position_ids` and `text_indices`
+   (`h3_attention/layout.py`): text, one block per image/video reference (or fl2va keyframe),
+   reference audio, target audio and target video.
+2. The step is the position of the target rows' timestep in `scheduler.timesteps`, and every
+   pipeline call (`set_timesteps`) starts a run from the configured strengths. Without a scheduler
+   the forwards are counted; pass `num_inference_steps=` so a phase schedule knows the run length.
+3. With control active, each block runs the chunked SDPA with the `NativeBiasPlanner` bias, as in
+   ComfyUI. Otherwise (control inactive, an attention mask, a sequence longer than `max_seq`, an
+   unrecognized layout, or a sharded sequence under context parallelism) the wrapped processor runs
+   unchanged, so `set_attention_backend()` keeps working for those calls.
+
+`uninstall()` (or leaving `with controller.patch(...)`) restores the processors and removes the
+hook; installing again does not nest wrappers. `install_controller_on_model(pipe, ...)` picks
+`pipe.transformer_ref` (Ref2VA) when it is loaded, otherwise `pipe.transformer`, together with
+`pipe.scheduler`.
 
 ## Presets
 
@@ -276,9 +291,33 @@ controller = H3AttentionController(config=config, schedule=SCHEDULE_PRESETS["bal
 patched_model, installed = install_comfyui(model, controller)  # model: ComfyUI ModelPatcher
 ```
 
+Diffusers:
+
+```python
+import torch
+from diffusers import ModularPipeline
+from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3ImageReference
+from h3_attention import SCHEDULE_PRESETS, install_controller_on_model
+
+pipe = ModularPipeline.from_pretrained("MiniMaxAI/MiniMax-H3", workflow="ref2va")
+pipe.load_components(dtype=torch.bfloat16)
+pipe.to("cuda")
+
+controller = install_controller_on_model(
+    pipe, preset="identity_preservation", schedule=SCHEDULE_PRESETS["balanced"]
+)
+videos = pipe(
+    prompt="The person from the reference walks through a garden",
+    references=[MiniMaxH3ImageReference.from_file("ref.png")],
+    num_inference_steps=30,
+    output="videos",
+)
+controller.uninstall()
+```
+
 ## Metrics & Debugging
 
-With `debug_attention` or `adaptive_mode` enabled, the native path samples metrics once per step
+With `debug_attention` or `adaptive_mode` enabled, both paths sample metrics once per step
 (block 0, 32 video query rows). The Debug node prints them as
 
 ```
@@ -300,7 +339,7 @@ debug_node.save_metrics("my_metrics.json")
 
 ```bash
 pytest                    # everything that runs without a GPU (workflows, native path, nodes, ...)
-pytest --run-slow         # + integration tests: CUDA, diffusers and H3_MODEL_PATH=/path/to/MiniMax-H3
+pytest --run-slow         # + end-to-end Diffusers tests: CUDA and the weights (H3_MODEL_PATH)
 python tools/generate_workflows.py --check
 ```
 
@@ -308,14 +347,13 @@ Tests that need diffusers are skipped when it is not installed.
 
 ## Benchmarking
 
-`examples/benchmark.py` compares configurations through the Diffusers path, which currently applies
-no bias (see [Diffusers Path](#diffusers-path-experimental)): its numbers do not reflect the
-ComfyUI path yet.
+`examples/benchmark.py` runs a Ref2VA pipeline without control and with each preset (phase schedule
+`balanced` by default), and reports the generation time and the attention metrics of every
+configuration. Visual quality is not scored.
 
 ```bash
 python examples/benchmark.py \
-    --model-path /path/to/MiniMax-H3 \
-    --variant ref2va \
+    --model-path MiniMaxAI/MiniMax-H3 \
     --prompt "Three characters dance duranguense together" \
     --reference-dir ./refs \
     --configs baseline reference_only identity_preservation maximum_coherence \
@@ -329,7 +367,8 @@ python examples/benchmark.py \
 | --------------------------------------------- | ------------------------------------------------------------------------ |
 | **Speed**                                     | Controlled blocks run chunked SDPA with a bias instead of Sage/sparse kernels |
 | **Long sequences are not controlled**         | Above `MAX_CONTROLLED_SEQ` the block falls back to the normal attention (logged once) |
-| **Diffusers path applies no bias**            | Needs the packed layout captured per call; use the ComfyUI path          |
+| **Diffusers path not yet run on real weights** | Checked on a small random model against explicit biased attention; `pytest --run-slow` runs it end to end |
+| **Reference blocks are inferred (Diffusers)**  | A video reference followed by a reference of the same frame size counts as one block |
 | **Schedules replace the configured strengths** | Use schedule `none` to keep the Settings values                         |
 | **Subject separation is heuristic**           | Penalizes attention between reference blocks; no segmentation            |
 | **Adaptive mode is heuristic**                | Not a learned controller; may oscillate                                  |
@@ -354,9 +393,10 @@ h3-attention/
 │   ├── controller.py        # H3AttentionController
 │   ├── native.py            # ComfyUI block patches, NativeBiasPlanner
 │   ├── comfyui.py           # install helpers
+│   ├── layout.py            # segments of a Diffusers packed sequence
 │   ├── scheduler.py         # AttentionSchedule, PhaseConfig, SCHEDULE_PRESETS
 │   ├── metrics.py           # AttentionMetrics and metric functions
-│   └── processor.py         # Diffusers processors (experimental)
+│   └── processor.py         # Diffusers attention processor
 ├── comfyui_nodes/           # Controller, Settings and Debug nodes
 ├── example_workflows/       # generated ComfyUI templates
 ├── tools/
@@ -371,7 +411,7 @@ h3-attention/
 
 - Python ≥ 3.10, PyTorch ≥ 2.4 with CUDA
 - ComfyUI with native MiniMax H3 support (for the nodes and workflows)
-- Optional: Diffusers ≥ 0.41 with the MiniMax H3 modules (experimental Diffusers path)
+- Optional: Diffusers ≥ 0.41 (MiniMax H3 modules) for the Diffusers path
 
 ## License
 

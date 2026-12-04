@@ -108,8 +108,9 @@ class NativeBiasPlanner:
     temporal windows, audio<->video sync) are evaluated per chunk as [chunk, S]
     masks so memory stays bounded (chunk ~1024 x S ~36k => ~150 MB fp32).
 
-    The semantic formulas mirror ``H3AttentionController.compute_attention_bias``
-    (the Diffusers path) so both integrations behave consistently.
+    Both integrations use it: the ComfyUI block patches below and the Diffusers
+    processor (``h3_attention.processor``), so a config biases attention the same
+    way in either.
     """
 
     def __init__(self, layout, config: AttentionControlConfig, state) -> None:
@@ -210,7 +211,7 @@ class NativeBiasPlanner:
         if self.video_seg is not None and self.audio_seg is None:
             pass  # layout always has both; defensive only
 
-        # 1) Reference boost (additive mode only, mirroring the Diffusers path).
+        # 1) Reference boost (additive mode only).
         if self.ref_strength > 0 and self.ref_mode == "additive":
             if self.video_seg is not None:
                 for r in self.ref_visual:
@@ -489,36 +490,43 @@ def controlled_forward(attn, controller, layout, x, rope_freqs, transformer_opti
     _maybe_record_metrics(controller, attn, planner, q, k, transformer_options)
 
     # [s, h, d] -> [1, h, s, d] for SDPA
-    qh = q.transpose(0, 1).unsqueeze(0)
-    kh = k.transpose(0, 1).unsqueeze(0)
-    vh = v.transpose(0, 1).unsqueeze(0)
+    out = biased_attention(
+        q.transpose(0, 1).unsqueeze(0),
+        k.transpose(0, 1).unsqueeze(0),
+        v.transpose(0, 1).unsqueeze(0),
+        planner,
+    )
+    return attn.out_proj(out.squeeze(0).transpose(0, 1).reshape(s, heads * head_dim).to(x.dtype))
 
+
+def biased_attention(qh, kh, vh, planner) -> torch.Tensor:
+    """SDPA over query chunks whose logits receive ``planner.rows`` as additive bias.
+
+    ``qh`` / ``kh`` / ``vh`` are ``[batch, heads, seq, head_dim]`` and so is the
+    result. After an error (typically OOM) the chunk is halved, down to
+    ``_MIN_CHUNK``; then the error is raised.
+    """
+    s = qh.shape[2]
     chunk = _INITIAL_CHUNK
-    out = None
     last_err: Optional[BaseException] = None
     while chunk >= _MIN_CHUNK:
         try:
-            candidate = torch.empty((s, heads * head_dim), dtype=x.dtype, device=x.device)
+            out = qh.new_empty((*qh.shape[:3], vh.shape[-1]))
             for a0 in range(0, s, chunk):
                 b0 = min(a0 + chunk, s)
-                bias = planner.rows(a0, b0, x.device, x.dtype)  # [c, S]
-                oc = F.scaled_dot_product_attention(
-                    qh[:, :, a0:b0], kh, vh, attn_mask=bias.unsqueeze(0).unsqueeze(0)
+                bias = planner.rows(a0, b0, qh.device, qh.dtype)  # [c, S]
+                out[:, :, a0:b0] = F.scaled_dot_product_attention(
+                    qh[:, :, a0:b0], kh, vh, attn_mask=bias[None, None]
                 )
-                candidate[a0:b0] = oc.squeeze(0).transpose(0, 1).reshape(b0 - a0, heads * head_dim)
-            out = candidate
-            break
-        except Exception as exc:  # noqa: BLE001 - shrink chunk then fall back
+            return out
+        except Exception as exc:  # noqa: BLE001 - shrink the chunk, then give up
             last_err = exc
-            if hasattr(torch.cuda, "empty_cache"):
+            if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             chunk //= 2
-
-    if out is None:
-        raise RuntimeError(
-            f"controlled attention failed at all chunk sizes down to {_MIN_CHUNK}: {last_err}"
-        )
-    return attn.out_proj(out)
+    raise RuntimeError(
+        f"controlled attention failed at all chunk sizes down to {_MIN_CHUNK}: {last_err}"
+    )
 
 
 def make_controlled_attention(block, controller, layout):
