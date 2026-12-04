@@ -1,12 +1,15 @@
 """
 Integration tests for H3 Attention Control with real model (requires GPU and model).
 
-Run with: pytest tests/test_integration.py -v -k "not slow" or with --run-slow for full tests.
+The tests marked slow are skipped unless pytest gets --run-slow; they also need
+CUDA and the weights at $H3_MODEL_PATH (Diffusers format).
 """
+
+import os
+from unittest.mock import Mock
 
 import pytest
 import torch
-from pathlib import Path
 
 from h3_attention import (
     H3AttentionController,
@@ -21,7 +24,7 @@ from h3_attention import (
 
 # Skip if no CUDA
 cuda_available = torch.cuda.is_available()
-MODEL_PATH = "/path/to/MiniMax-H3"  # Set via env or config
+MODEL_PATH = os.environ.get("H3_MODEL_PATH", "/path/to/MiniMax-H3")
 
 
 @pytest.mark.skipif(not cuda_available, reason="CUDA not available")
@@ -255,6 +258,10 @@ class TestRef2VAIntegration:
 
 def test_install_controller_convenience():
     """Test convenience function."""
+    pytest.importorskip(
+        "diffusers.models.transformers.transformer_minimax_h3",
+        reason="the Diffusers install path needs diffusers with MiniMax H3 support",
+    )
     from h3_attention import install_controller_on_model, remove_controller_from_model
 
     mock_model = Mock()
@@ -267,10 +274,6 @@ def test_install_controller_convenience():
 
     remove_controller_from_model(mock_model, controller)
     assert controller._installed_transformer is None
-
-
-# Mock for testing without model
-from unittest.mock import Mock
 
 
 if __name__ == "__main__":

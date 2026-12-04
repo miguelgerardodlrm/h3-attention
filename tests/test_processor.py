@@ -6,6 +6,11 @@ import pytest
 import torch
 from unittest.mock import Mock, MagicMock, patch
 
+pytest.importorskip(
+    "diffusers.models.transformers.transformer_minimax_h3",
+    reason="the Diffusers processors need diffusers with MiniMax H3 support",
+)
+
 from h3_attention import (
     H3AttentionController,
     AttentionControlConfig,
