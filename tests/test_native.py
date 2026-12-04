@@ -57,8 +57,9 @@ class FakeLayout:
                 for r in range(a, b):
                     pos[r, 0] = ((r - a) // vpf) * 1.6
             elif kind == "audio":
+                # channel-major stereo like ComfyUI/Diffusers: ch0 t0..4, then ch1 t0..4
                 for r in range(a, b):
-                    pos[r, 0] = (r - a) // 2
+                    pos[r, 0] = (r - a) % 5
         self.position_ids = pos
 
 
@@ -472,14 +473,23 @@ def test_temporal_strict_is_constant():
     assert torch.allclose(rows[0:10, 50:60], torch.full((10, 10), 0.4), atol=1e-5)
 
 
+def test_audio_frames_follow_rotary_time():
+    p = _planner()
+    # channel-major rows 30..39: both stereo channels cover audio frames 0..4
+    assert p.aframe.tolist() == [0, 1, 2, 3, 4, 0, 1, 2, 3, 4]
+    assert (p.audio_t, p.latent_t) == (5, 6)
+    assert p.vframe.tolist() == [f for f in range(6) for _ in range(10)]
+
+
 def test_audio_video_sync_pairs_frames():
     p = _planner(audio_strength=0.5, audio_video_sync=True)
-    # audio rows 30..39 (2 rows/frame => frames 0,0,1,1,2,2,3,3,4,4)
     rows = p.rows(30, 40, torch.device("cpu"), torch.float32)
-    # audio frames 0/1 map near video frames 0/1 -> video frame 0 columns match
-    assert torch.allclose(rows[0:4, 40:50], torch.full((4, 10), 0.5), atol=1e-5)
+    # audio frames 0/1 of both channels map near video frames 0/1 -> video frame 0 columns match
+    for r in (0, 1, 5, 6):
+        assert torch.allclose(rows[r, 40:50], torch.full((10,), 0.5), atol=1e-5)
     # audio frame 2 maps to video ~frame 2 -> no match with video frame 0
-    assert float(rows[4, 40:50].abs().max()) == 0.0
+    for r in (2, 7):
+        assert float(rows[r, 40:50].abs().max()) == 0.0
     # audio -> ref_audio += 0.7 * 0.5 (from mechanism 6)
     assert torch.allclose(rows[:, 25:30], torch.full((10, 5), 0.35), atol=1e-5)
 

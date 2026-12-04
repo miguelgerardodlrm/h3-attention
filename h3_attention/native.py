@@ -80,6 +80,25 @@ def _seg_list(layout) -> List[Tuple[int, int, str]]:
     return [(int(a), int(b), str(k)) for (a, b, k) in layout.segments]
 
 
+def _segment_frames(
+    times: torch.Tensor, segs: List[Tuple[int, int, str]], seg: Optional[int]
+) -> Tuple[Optional[torch.Tensor], int, Optional[Tuple[int, int]]]:
+    """Frame index of every row of ``seg``: the rank of its rotary time.
+
+    Video rows are frame-major and audio rows channel-major (ch0 t0..T-1, then
+    ch1 t0..T-1) in both ComfyUI and Diffusers, so a row-arithmetic frame index
+    would place the two audio channels at different times; the rotary time
+    gives both channels the same frame.
+    """
+    if seg is None:
+        return None, 1, None
+    a, b, _ = segs[seg]
+    if b <= a:
+        return torch.empty(0, dtype=torch.long), 1, (a, b)
+    _, frame = torch.unique(times[a:b], sorted=True, return_inverse=True)
+    return frame.long(), int(frame.max()) + 1, (a, b)
+
+
 class NativeBiasPlanner:
     """Builds the additive attention bias ``rows(a, b) -> [b - a, S]``.
 
@@ -137,26 +156,9 @@ class NativeBiasPlanner:
             segs[0],
             segs[-1],
         )
-        self.latent_t = max(1, int(sig[1])) if sig else 1
-        self.audio_t = max(1, int(sig[4])) if sig else 1
-
-        if self.video_seg is not None:
-            vlen = segs[self.video_seg][1] - segs[self.video_seg][0]
-            vpf = max(1, vlen // self.latent_t)
-            self.vframe = torch.arange(vlen, dtype=torch.long) // vpf
-            self.video_span = (segs[self.video_seg][0], segs[self.video_seg][1])
-        else:
-            self.vframe = None
-            self.video_span = None
-
-        if self.audio_seg is not None:
-            alen = segs[self.audio_seg][1] - segs[self.audio_seg][0]
-            apf = max(1, alen // self.audio_t)
-            self.aframe = torch.arange(alen, dtype=torch.long) // apf
-            self.audio_span = (segs[self.audio_seg][0], segs[self.audio_seg][1])
-        else:
-            self.aframe = None
-            self.audio_span = None
+        times = pos[:, 0].detach().to("cpu", torch.float64)
+        self.vframe, self.latent_t, self.video_span = _segment_frames(times, segs, self.video_seg)
+        self.aframe, self.audio_t, self.audio_span = _segment_frames(times, segs, self.audio_seg)
 
         # Scalar snapshots (config may be rewritten by the phase schedule each
         # step; the planner cache key includes the strengths so this is safe).
