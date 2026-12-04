@@ -21,6 +21,7 @@ import torch.nn.functional as F
 
 from h3_attention import (
     AttentionControlConfig,
+    AttentionSchedule,
     H3AttentionController,
     SCHEDULE_PRESETS,
     install_comfyui,
@@ -135,7 +136,15 @@ def dit_patches(patcher):
     return patcher.model_options["transformer_options"]["patches_replace"]["dit"]
 
 
-def run_block(patcher, controller, block_index: int = 0, seq_len: int = 100, bad_layout=False):
+def run_block(
+    patcher,
+    controller,
+    block_index: int = 0,
+    seq_len: int = 100,
+    bad_layout=False,
+    sigma: float = 0.75,
+    sample_sigmas=(1.0, 0.5, 0.0),
+):
     """Mimics comfy/ldm/minimax/model.py `_forward` for one block."""
     layout = FakeLayout(seq_len=seq_len)
     if bad_layout:
@@ -159,8 +168,8 @@ def run_block(patcher, controller, block_index: int = 0, seq_len: int = 100, bad
     block = blocks[block_index]
     topts = {
         "block_index": block_index,
-        "sigmas": torch.tensor(0.75),
-        "sample_sigmas": torch.tensor([1.0, 0.5, 0.0]),
+        "sigmas": torch.tensor(sigma),
+        "sample_sigmas": torch.tensor(sample_sigmas),
     }
 
     def block_wrap(args):
@@ -342,6 +351,46 @@ def test_step_update_from_sigmas_and_schedule():
     assert controller.state.current_timestep == 0.75
     # balanced schedule EARLY phase replaces strengths (ref 0.3, identity 0.3)
     assert abs(controller.config.reference_strength - 0.3) < 1e-6
+
+
+# Early and middle phases set every strength to 0; the late phase turns the
+# reference mechanism back on.
+OFF_THEN_ON = AttentionSchedule.three_phase(early={}, middle={}, late={"reference_strength": 0.4})
+FOUR_STEPS = (1.0, 0.75, 0.5, 0.25, 0.0)
+
+
+def test_schedule_turns_control_back_on_after_a_zero_phase():
+    controller = H3AttentionController(
+        config=AttentionControlConfig(reference_strength=0.9), schedule=OFF_THEN_ON
+    )
+    patched, _ = install_with_prev(controller)
+
+    _, _, block = run_block(patched, controller, sigma=1.0, sample_sigmas=FOUR_STEPS)
+    assert controller.config.is_active is False  # early phase: all strengths 0
+    assert block.attn.native_calls == 1  # delegated to the native attention
+
+    _, _, block = run_block(patched, controller, sigma=0.25, sample_sigmas=FOUR_STEPS)
+    assert controller.state.step == 3
+    assert controller.config.reference_strength == 0.4
+    assert block.attn.native_calls == 1  # controlled again: no new native call
+
+
+def test_pre_run_callback_starts_each_run_from_the_configured_strengths():
+    controller = H3AttentionController(
+        config=AttentionControlConfig(reference_strength=0.9, debug_attention=True),
+        schedule=OFF_THEN_ON,
+    )
+    patched, _ = install_with_prev(controller)
+    run_block(patched, controller, sigma=0.25, sample_sigmas=FOUR_STEPS)
+    assert controller.config.reference_strength == 0.4  # late phase value
+    assert controller.state.metrics_history  # debug metrics recorded this run
+
+    patched.callbacks["on_pre_run"]["h3_attention"](patched)
+
+    assert controller.config.reference_strength == 0.9
+    assert controller.state.metrics_history == []
+    assert controller.state.metrics_step is None
+    assert (controller.state.step, controller.state.run) == (0, 1)
 
 
 # ---------------------------------------------------------------------------

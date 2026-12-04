@@ -188,7 +188,7 @@ class NativeBiasPlanner:
             idx = torch.nonzero(self.seg_id == self.anchor_seg, as_tuple=False)
             if idx.numel() > 0:
                 self._anchor_span = (int(idx[0].item()), int(idx[-1].item()) + 1)
-        self._device: Optional[torch.device] = None
+        self._on_device: Dict[torch.device, Tuple[torch.Tensor, ...]] = {}
 
     # -- construction helpers ------------------------------------------------
 
@@ -274,9 +274,28 @@ class NativeBiasPlanner:
 
     # -- per-chunk rows ------------------------------------------------------
 
+    def _tensors(self, device: torch.device) -> Tuple[torch.Tensor, ...]:
+        """Lookup tensors on ``device``, copied once per planner instead of per chunk."""
+        device = torch.device(device)
+        cached = self._on_device.get(device)
+        if cached is None:
+            empty = torch.empty(0, dtype=torch.long)
+            cached = tuple(
+                x.to(device)
+                for x in (
+                    self.seg_id,
+                    self.table,
+                    self.t,
+                    self.vframe if self.vframe is not None else empty,
+                    self.aframe if self.aframe is not None else empty,
+                )
+            )
+            self._on_device[device] = cached
+        return cached
+
     def rows(self, a: int, b: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        seg = self.seg_id.to(device)
-        out = self.table.to(device).index_select(0, seg[a:b]).index_select(1, seg)
+        seg, table, t, vframe, aframe = self._tensors(device)
+        out = table.index_select(0, seg[a:b]).index_select(1, seg)
 
         # 2b) Identity lock, local/patch scope: 0.9^|dt| decay towards anchor.
         if (
@@ -289,7 +308,6 @@ class NativeBiasPlanner:
             ca, cb = self.anchor_span if self.anchor_span else (0, 0)
             qa, qb = max(a, va), min(b, vb)
             if qa < qb and cb > ca:
-                t = self.t.to(device)
                 tq = t[qa:qb]
                 ta = t[ca:cb].mean()
                 w = (0.9 ** (tq - ta).abs()).unsqueeze(1)
@@ -300,7 +318,7 @@ class NativeBiasPlanner:
             va, vb = self.video_span
             qa, qb = max(a, va), min(b, vb)
             if qa < qb:
-                vf = self.vframe.to(device)
+                vf = vframe
                 d = (vf[qa - va : qb - va].unsqueeze(1) - vf.unsqueeze(0)).abs()
                 mask = (d > 0) & (d <= self.temporal_window)
                 if self.temporal_mode == "strict":
@@ -314,7 +332,7 @@ class NativeBiasPlanner:
             aa, ab = self.audio_span
             qa, qb = max(a, aa), min(b, ab)
             if qa < qb:
-                af = self.aframe.to(device)
+                af = aframe
                 d = (af[qa - aa : qb - aa].unsqueeze(1) - af.unsqueeze(0)).abs()
                 mask = (d > 0) & (d <= self.temporal_window)
                 out[qa - a : qb - a, aa:ab] += torch.where(mask, self.temporal_lock * 0.5, 0.0)
@@ -332,20 +350,20 @@ class NativeBiasPlanner:
             va, vb = self.video_span
             qa, qb = max(a, aa), min(b, ab)
             if qa < qb:
-                af = self.aframe.to(device)
+                af = aframe
                 target = torch.round(
                     af[qa - aa : qb - aa].float() * ((self.latent_t - 1) / max(1, self.audio_t - 1))
                 ).long()
-                d = (self.vframe.to(device).unsqueeze(0) - target.unsqueeze(1)).abs()
+                d = (vframe.unsqueeze(0) - target.unsqueeze(1)).abs()
                 out[qa - a : qb - a, va:vb] += torch.where(d <= 1, self.audio_strength, 0.0)
 
             qa, qb = max(a, va), min(b, vb)
             if qa < qb:
-                vf = self.vframe.to(device)
+                vf = vframe
                 target = torch.round(
                     vf[qa - va : qb - va].float() * ((self.audio_t - 1) / max(1, self.latent_t - 1))
                 ).long()
-                d = (self.aframe.to(device).unsqueeze(0) - target.unsqueeze(1)).abs()
+                d = (aframe.unsqueeze(0) - target.unsqueeze(1)).abs()
                 out[qa - a : qb - a, aa:ab] += torch.where(d <= 1, self.audio_strength, 0.0)
 
         out = out * self.bias_scale
@@ -385,11 +403,11 @@ def _maybe_record_metrics(controller, attn, planner, q, k, transformer_options) 
     if int(transformer_options.get("block_index", 0)) != 0:
         return
     step = controller.state.step
-    if getattr(controller, "_native_metrics_step", None) == step:
+    if controller.state.metrics_step == step:
         return
     if planner.video_span is None:
         return
-    controller._native_metrics_step = step
+    controller.state.metrics_step = step
     try:
         va, vb = planner.video_span
         n = min(_METRIC_SAMPLES, vb - va)
@@ -541,9 +559,11 @@ def _make_block_patch(block, block_index: int, controller, prev, max_seq: int):
         topts = args.get("transformer_options") or {}
         layout = args.get("layout") or topts.get("minimax_h3_layout")
         control = False
+        if layout is not None and int(topts.get("block_index", block_index)) == 0:
+            # Before the activity check: the phase schedule can switch a
+            # mechanism back on after a phase that set every strength to 0.
+            maybe_update_step(controller, topts)
         if controller.config.is_active and layout is not None:
-            if int(topts.get("block_index", block_index)) == 0:
-                maybe_update_step(controller, topts)
             seq = int(getattr(layout, "seq_len", args["img"].shape[0]))
             if seq <= max_seq:
                 control = True
@@ -582,9 +602,11 @@ def install_comfyui(
     try:
         import comfy.patcher_extension
 
-        prepare_key = comfy.patcher_extension.CallbacksMP.ON_PREPARE_STATE
-    except ImportError:  # outside ComfyUI (tests); same string value anyway
-        prepare_key = "on_prepare_state"
+        callbacks = comfy.patcher_extension.CallbacksMP
+        prepare_key = callbacks.ON_PREPARE_STATE
+        pre_run_key = getattr(callbacks, "ON_PRE_RUN", None)
+    except ImportError:  # outside ComfyUI (tests); same string values anyway
+        prepare_key, pre_run_key = "on_prepare_state", "on_pre_run"
 
     m = model_patcher.clone()
     try:
@@ -632,7 +654,13 @@ def install_comfyui(
 
     m.add_callback_with_key(prepare_key, "h3_attention", _prepare)
 
-    controller._native_installed_on = m
+    # Every sampling run starts from the configured strengths (the schedule and
+    # adaptive mode rewrite them step by step on the shared controller).
+    def _pre_run(model_patcher_):
+        controller.reset_run()
+
+    if pre_run_key is not None:
+        m.add_callback_with_key(pre_run_key, "h3_attention", _pre_run)
     logger.info(
         "h3-attention: installed native block patches on %d blocks (max_seq=%d, mechanisms=%s)",
         len(blocks),

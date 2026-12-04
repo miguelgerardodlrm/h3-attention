@@ -79,6 +79,10 @@ class ControllerState:
     adaptive_params: Dict[str, float] = field(default_factory=dict)
     reference_indices: Dict[str, torch.Tensor] = field(default_factory=dict)
     layout_info: Dict[str, Any] = field(default_factory=dict)
+    run: int = 0
+    """Sampling runs started since install (see ``reset_run``)."""
+    metrics_step: Optional[int] = None
+    """Last step the native path sampled metrics for (once per step)."""
 
 
 class H3AttentionController:
@@ -120,6 +124,9 @@ class H3AttentionController:
             config = AttentionControlConfig()
 
         self.config = config
+        # The phase schedule and adaptive mode rewrite the strengths of
+        # ``self.config`` step by step; reset_run() restores this copy.
+        self._base_config = config.copy()
         self.schedule = schedule
         self.state = ControllerState()
 
@@ -275,6 +282,21 @@ class H3AttentionController:
             if transformer.transformer_blocks
             else 0,
         }
+
+    def reset_run(self) -> None:
+        """Start a sampling run from the configuration the controller was built with.
+
+        Called before every sampling run by the native ComfyUI path. Without it
+        a cached controller would begin the next run with the previous run's
+        last-step strengths, adaptive increments would compound across runs and
+        the metrics history would keep growing.
+        """
+        self.config = self._base_config.copy()
+        self.state = ControllerState(
+            reference_indices=self.state.reference_indices,
+            layout_info=self.state.layout_info,
+            run=self.state.run + 1,
+        )
 
     def update_step(self, step: int, total_steps: int, timestep: float):
         """Update controller state for current denoising step."""
