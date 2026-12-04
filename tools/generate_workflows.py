@@ -1,75 +1,143 @@
 #!/usr/bin/env python3
-"""Generate the h3-attention example workflows.
+"""Generate the h3-attention example workflows: the single source of truth.
 
-Writes LiteGraph JSON in ComfyUI's workflow format (version 0.4):
-6-element links ``[id, src_id, src_slot, tgt_id, tgt_slot, type]``,
-socket inputs only (widgets live exclusively in ``widgets_values``),
-populated ``outputs[].links`` (``null`` when unused).
+Do not edit ``example_workflows/*.json`` by hand or re-save them from ComfyUI.
+Change this file, then run::
 
-Node/widget schemas verified against:
-- ComfyUI core (UNETLoader, CLIPLoader, VAELoader, LoadImage, MiniMaxH3ReferenceToVideo,
-  BasicGuider, BasicScheduler, RandomNoise, KSamplerSelect, SamplerCustomAdvanced,
-  VAEDecode, VAEDecodeAudio, CreateVideo, SaveVideo, PreviewImage, BlockSparseAttention)
-- kijai/ComfyUI-KJNodes (PathchSageAttentionKJ, ModelPreviewOverrideKJ)
-- xmarre/ComfyUI-Spectrum-MiniMax-H3 (SpectrumApplyMiniMaxH3)
-- this repo (H3AttentionController/Settings/Debug)
+    python tools/generate_workflows.py           # rewrite both templates
+    python tools/generate_workflows.py --check   # exit 1 if the JSON is stale
 
-Run:  python tools/generate_workflows.py
+``tests/test_workflows.py`` fails when the committed JSON drifts from this output.
+
+Both templates share one graph. ``TEMPLATES`` holds only what differs between
+them: reference images, prompt, H3 Settings values and the output prefix.
+
+Graph, as laid out on the canvas (numbered groups, read left to right)::
+
+    1 Models ─► 2 LoRA + speed ─► 3 H3 Attention ──────────► 6 Pass 1 (H3 model, high sigmas)
+                  │ (plain LoRA model)                               │ x0
+    4 Inputs ─► conditioning + latent ─► 6 / 8                       ▼
+    5 Steps & seed: BasicScheduler ─► SplitSigmas      7 Upscale ×1.5 (video latent only)
+                                                                     ▼
+                  └────────────────────────────────────► 8 Pass 2 (plain model, low sigmas)
+                                                                     ▼
+                                                                9 Output
+
+Pass 2 deliberately skips the H3 controller (and Spectrum): the controller
+derives its phase from the sigmas it receives, so on the low half of
+SplitSigmas it would restart at the "early" phase and bleed the references
+into the refinement as ghosting.
+
+Serialization: LiteGraph workflow format 0.4. Links are 6-element lists
+``[id, src_id, src_slot, tgt_id, tgt_slot, type]``; outputs carry ``links``
+(``null`` when unused) and inputs carry ``link``.
+
+Node and widget schemas follow ComfyUI core plus these packs:
+kijai/ComfyUI-KJNodes (PathchSageAttentionKJ, ModelPreviewOverrideKJ),
+xmarre/ComfyUI-Spectrum-MiniMax-H3 (SpectrumApplyMiniMaxH3),
+rgthree/rgthree-comfy (Power Lora Loader),
+LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler (MinimaxH3LatentUpscaler3D)
+and this repository (H3AttentionSettings, H3AttentionController).
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "example_workflows"
 
-UNET_NAME = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+# ---- model files (names as ComfyUI lists them) -----------------------------
+UNET_NAME = "Minimax-h3_Singularity_ref2va_v2_Pruned_w4a8.safetensors"
 CLIP_NAME = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
 AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
+TURBO_LORA = "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
+UPSCALER = "minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors"
 
-SPECTRUM_W = [True, 0.5, 4, 0.1, 2, 0.75, 5, 1, 8, False, "system_ram"]
+# ---- generation settings shared by both templates ---------------------------
+FPS = 24
+DURATION_S = 5
+# Seconds -> frames, rounded up to the next 17k + 5 count (5, 22, ..., 124).
+FRAMES_EXPR = f"max(5, round(a * {FPS})) + (5 - (max(5, round(a * {FPS})) % 17)) % 17"
+RESOLUTION = ["16:9 (Widescreen)", 0.5, 32]  # aspect, megapixels, multiple -> 960x544
+WIDTH, HEIGHT, FRAMES = 960, 544, 124  # what RESOLUTION / FRAMES_EXPR produce
+TOTAL_STEPS = 8  # BasicScheduler: beta schedule over both passes
+PASS1_STEPS = 6  # SplitSigmas: steps [0, 6) run on the H3 model, the rest in pass 2
+UPSCALE = 1.5
+SEED = 42
+
+SPECTRUM_W = [True, 0.5, 1, 0.1, 2, 0.75, 1, 1, 8, True, "system_ram"]
 SAGE_W = ["auto", False]
-# BlockSparseAttention (core, io.DynamicCombo): selection+tau, start, end,
-# dense_blocks, min_tokens, extra_tokens, sink_conditioning, verbose == 9 widgets.
-SPARSE_W = ["sol-attn", 1.3, 0.2, 1.0, "", 12288, 256, "exact_kv_and_rows", False]
-PREVIEW_OVR_W = [1024, 80, True, 1, 12, "none"]
+PREVIEW_W = [1024, 80, True, 1, 12, "none"]
+UPSCALER_W = [UPSCALER, "scale by multiplier", UPSCALE, 32, True, True, "cuda", "fp16"]
+CONTROLLER_W = ["custom", "balanced"]  # preset, schedule
 
-KINDS = {
-    "maximum_coherence": dict(
-        out_name="h3_attention_maximum_coherence.json",
-        settings_w=[
-            "maximum_coherence",
-            0.4,
-            "additive",
-            0.5,
-            0.97,
-            "global",
-            0.3,
-            0.35,
-            7,
-            "smooth",
-            0.3,
-            0.4,
-            0.2,
-            True,
-            False,
-            0.4,
-            0.08,
-            False,
-            10,
-        ],
-        debug_path="h3_attention_metrics.json",
-        save_prefix="video/h3_attention_test",
-        ref_images=["refs/mikhael_ref.png", "refs/kingpin_ref.png", "refs/vesper_ref.png"],
-        prompt=(
+# Widget order of H3AttentionSettings (checked against the node by the tests).
+SETTINGS_ORDER = (
+    "preset",
+    "reference_strength",
+    "reference_boost_mode",
+    "identity_lock",
+    "identity_temporal_decay",
+    "identity_spatial_scope",
+    "prompt_adherence",
+    "temporal_lock",
+    "temporal_window",
+    "temporal_mode",
+    "subject_separation",
+    "min_subject_distance",
+    "audio_strength",
+    "audio_video_sync",
+    "adaptive_mode",
+    "adaptive_threshold",
+    "adaptive_learning_rate",
+    "debug_attention",
+    "debug_log_interval",
+)
+SETTINGS_BASE = {
+    "reference_boost_mode": "additive",
+    "identity_temporal_decay": 0.97,
+    "identity_spatial_scope": "global",
+    "temporal_mode": "smooth",
+    "audio_video_sync": True,
+    "adaptive_mode": False,
+    "adaptive_threshold": 0.4,
+    "adaptive_learning_rate": 0.08,
+    "debug_attention": False,
+    "debug_log_interval": 10,
+}
+
+MIKHAEL = (
+    "<Picture 1> is Mikhael, tall male with silver hair, black tactical vest, "
+    "dark cargo pants, combat boots.\n"
+)
+TEMPLATES = {
+    "maximum_coherence": {
+        "out_name": "h3_attention_maximum_coherence.json",
+        "save_prefix": "video/h3_attention_test",
+        "ref_images": ["refs/mikhael_ref.png", "refs/kingpin_ref.png", "refs/vesper_ref.png"],
+        "settings": {
+            **SETTINGS_BASE,
+            "preset": "maximum_coherence",
+            "reference_strength": 0.4,
+            "identity_lock": 0.5,
+            "prompt_adherence": 0.3,
+            "temporal_lock": 0.35,
+            "temporal_window": 7,
+            "subject_separation": 0.3,
+            "min_subject_distance": 0.4,
+            "audio_strength": 0.2,
+        },
+        "prompt": (
             "subject_definitions:\n"
-            "<Picture 1> is Mikhael, tall male with silver hair, black tactical vest, "
-            "dark cargo pants, combat boots.\n"
-            "<Picture 2> is Kingpin, massive bald male in white suit, gold accessories, cane.\n"
-            "<Picture 3> is Vesper, athletic female with red hair in ponytail, leather jacket, jeans.\n"
+            + MIKHAEL
+            + "<Picture 2> is Kingpin, massive bald male in white suit, gold accessories, cane.\n"
+            "<Picture 3> is Vesper, athletic female with red hair in ponytail, leather jacket, "
+            "jeans.\n"
             "\n"
             "summary:\n"
             "Three characters dance duranguense together in a cantina. Mikhael leads with "
@@ -77,59 +145,108 @@ KINDS = {
             "between them. All maintain exact clothing and identity from references. Camera "
             "circles the trio at eye level. Energetic norteno music with accordion and bajo sexto."
         ),
-    ),
-    "single_character": dict(
-        out_name="h3_attention_single_character.json",
-        settings_w=[
-            "identity_preservation",
-            0.25,
-            "additive",
-            0.5,
-            0.97,
-            "global",
-            0.2,
-            0.25,
-            5,
-            "smooth",
-            0.1,
-            0.3,
-            0.15,
-            True,
-            False,
-            0.4,
-            0.08,
-            False,
-            10,
-        ],
-        debug_path="h3_attention_single_char_metrics.json",
-        save_prefix="video/h3_attention_single_char",
-        ref_images=["refs/mikhael_ref.png"],
-        prompt=(
-            "subject_definitions:\n"
-            "<Picture 1> is Mikhael, tall male with silver hair, black tactical vest, "
-            "dark cargo pants, combat boots.\n"
-            "\n"
+    },
+    "single_character": {
+        "out_name": "h3_attention_single_character.json",
+        "save_prefix": "video/h3_attention_single_char",
+        "ref_images": ["refs/mikhael_ref.png"],
+        "settings": {
+            **SETTINGS_BASE,
+            "preset": "identity_preservation",
+            "reference_strength": 0.25,
+            "identity_lock": 0.5,
+            "prompt_adherence": 0.2,
+            "temporal_lock": 0.25,
+            "temporal_window": 5,
+            "subject_separation": 0.1,
+            "min_subject_distance": 0.3,
+            "audio_strength": 0.15,
+        },
+        "prompt": (
+            "subject_definitions:\n" + MIKHAEL + "\n"
             "summary:\n"
             "Mikhael performs a solo duranguense dance in a cantina. Precise footwork, "
             "confident posture, silver hair catching the light. Camera circles at eye level. "
             "Energetic norteno music with accordion and bajo sexto."
         ),
-    ),
+    },
 }
+
+NOTE = """\
+### h3-attention template
+
+**Edit:** the yellow group (reference images, prompt, size, duration) and the seed.
+`<Picture 1>`, `<Picture 2>`, ... in the prompt are the reference images in input order.
+
+**Flow:** pass 1 runs on the H3-controlled model (high sigmas), the video latent is
+upscaled ×1.5, pass 2 refines on the plain LoRA model (low sigmas).
+Keep pass 2 off the H3 model: it would restart the phase schedule and ghost the references.
+
+**Steps:** `BasicScheduler` = total steps, `SplitSigmas` = steps of pass 1.
+
+**Strengths:** with schedule `balanced` the six strength sliders of the Settings node are
+replaced per phase; choose schedule `none` to apply them as set.
+"""
+
+# ---- canvas layout -----------------------------------------------------------
+TITLE_H = 30  # LiteGraph node title bar, drawn above node["pos"]
+GROUP_HEADER = 44  # group title band
+GROUP_PAD = 20
+NODE_GAP = 40  # horizontal gap between nodes of one group
+ROW_GAP = 50  # vertical gap between stacked nodes (covers the next title bar)
+GROUP_GAP = 2 * GROUP_PAD + 40  # horizontal gap between nodes of adjacent groups
+
+BLUE, PALE_BLUE, PURPLE, YELLOW = "#88A", "#3f789e", "#a1309b", "#b58b2a"
+CYAN, GREEN, BROWN, GREY = "#8AA", "#8A8", "#b06634", "#444"
+INPUT_COLOR = {"color": "#322", "bgcolor": "#533"}  # user-facing inputs
+
+
+def compatible(out_type: str, in_type: str) -> bool:
+    """ComfyUI socket compatibility: equal, wildcard, or one of a type list."""
+    if out_type == in_type or "*" in (out_type, in_type):
+        return True
+    return out_type in {t.strip() for t in in_type.split(",")}
+
+
+def sock(name, type_, shape=None, **extra):
+    s = {"name": name, "type": type_}
+    if shape is not None:
+        s["shape"] = shape
+    s.update(extra)
+    return s
+
+
+def widget_sock(name, type_):
+    """An input that drives a widget (``widget`` marker, value from the link)."""
+    return {"name": name, "type": type_, "widget": {"name": name}}
+
+
+class Column:
+    """Stacks nodes top-down at a fixed x."""
+
+    def __init__(self, x: int, y: int) -> None:
+        self.x, self.y = x, y
+
+    def place(self, size) -> tuple[int, int]:
+        pos = (self.x, self.y)
+        self.y += size[1] + ROW_GAP
+        return pos
 
 
 class Graph:
-    """Builds one workflow: nodes with socket inputs/outputs, then 6-elem links."""
+    """One workflow: nodes, 6-element links and groups."""
 
     def __init__(self) -> None:
         self.nodes: list[dict] = []
         self.links: list[list] = []
+        self.groups: list[dict] = []
         self._by_id: dict[int, dict] = {}
-        self._next_node = 1
 
-    def node(self, type_, pos, size, inputs, outputs, widgets=None, title=None):
-        nid = self._next_node
-        self._next_node += 1
+    # -- construction ----------------------------------------------------------
+
+    def node(self, type_, at, size, inputs=(), outputs=(), widgets=(), title=None, **extra):
+        pos = at.place(size) if isinstance(at, Column) else at
+        nid = len(self.nodes) + 1
         node = {
             "id": nid,
             "type": type_,
@@ -138,14 +255,14 @@ class Graph:
             "flags": {},
             "order": 0,
             "mode": 0,
-            # fill link fields after all links are known
             "inputs": [dict(i, link=None) for i in inputs],
             "outputs": [dict(o, links=None) for o in outputs],
-            "properties": {"Node name for S&R": type_},
-            "widgets_values": list(widgets) if widgets is not None else [],
+            "properties": extra.pop("properties", {"Node name for S&R": type_}),
+            "widgets_values": list(widgets),
         }
         if title:
             node["title"] = title
+        node.update(extra)
         self.nodes.append(node)
         self._by_id[nid] = node
         return nid
@@ -155,18 +272,43 @@ class Graph:
         self.links.append([lid, src, src_slot, tgt, tgt_slot, type_])
         return lid
 
-    def _resolve(self):
+    def group(self, title, members, color):
+        x0 = min(self._by_id[m]["pos"][0] for m in members) - GROUP_PAD
+        y0 = min(self._by_id[m]["pos"][1] for m in members) - TITLE_H - GROUP_HEADER
+        x1 = max(self.right(m) for m in members) + GROUP_PAD
+        y1 = max(self.bottom(m) for m in members) + GROUP_PAD
+        self.groups.append(
+            {
+                "id": len(self.groups) + 1,
+                "title": title,
+                "bounding": [x0, y0, x1 - x0, y1 - y0],
+                "color": color,
+                "font_size": 24,
+                "flags": {},
+            }
+        )
+
+    def right(self, *ids) -> int:
+        return max(self._by_id[i]["pos"][0] + self._by_id[i]["size"][0] for i in ids)
+
+    def bottom(self, *ids) -> int:
+        return max(self._by_id[i]["pos"][1] + self._by_id[i]["size"][1] for i in ids)
+
+    # -- serialization ---------------------------------------------------------
+
+    def _resolve(self) -> None:
         for lid, src, ss, tgt, ts, type_ in self.links:
             out = self._by_id[src]["outputs"][ss]
             inp = self._by_id[tgt]["inputs"][ts]
-            assert out["type"] == type_ == inp["type"], (
+            assert compatible(out["type"], type_) and compatible(type_, inp["type"]), (
                 f"link {lid}: type mismatch {out['type']} / {type_} / {inp['type']}"
             )
+            assert inp["link"] is None, f"link {lid}: input already connected"
             out["links"] = (out["links"] or []) + [lid]
             inp["link"] = lid
 
-    def _orders(self):
-        # Kahn topological sort, stable by insertion id
+    def _orders(self) -> None:
+        # Kahn topological sort, stable by node id.
         indeg = {n["id"]: 0 for n in self.nodes}
         adj: dict[int, list[int]] = {n["id"]: [] for n in self.nodes}
         for _, src, _, tgt, _, _ in self.links:
@@ -185,271 +327,444 @@ class Graph:
                     ready.sort()
         assert order == len(self.nodes), "graph has a cycle"
 
-    def render(self, slug):
+    def _check_layout(self) -> None:
+        def rect(n):  # node body plus its title bar
+            (x, y), (w, h) = n["pos"], n["size"]
+            return x, y - TITLE_H, x + w, y + h
+
+        def overlap(a, b):
+            return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+        rects = [(n["id"], rect(n)) for n in self.nodes]
+        for i, (ida, ra) in enumerate(rects):
+            for idb, rb in rects[i + 1 :]:
+                assert not overlap(ra, rb), f"nodes {ida} and {idb} overlap"
+        boxes = [
+            (g["title"], (g["bounding"][0], g["bounding"][1],
+                          g["bounding"][0] + g["bounding"][2],
+                          g["bounding"][1] + g["bounding"][3]))
+            for g in self.groups
+        ]  # fmt: skip
+        for i, (ta, ba) in enumerate(boxes):
+            for tb, bb in boxes[i + 1 :]:
+                assert not overlap(ba, bb), f"groups {ta!r} and {tb!r} overlap"
+
+    def render(self, slug: str) -> dict:
         self._resolve()
         self._orders()
+        self._check_layout()
         return {
             "id": slug,
             "revision": 0,
-            "last_node_id": max(n["id"] for n in self.nodes),
-            "last_link_id": max(l[0] for l in self.links),
+            "last_node_id": len(self.nodes),
+            "last_link_id": len(self.links),
             "nodes": self.nodes,
             "links": self.links,
-            "groups": [],
+            "groups": self.groups,
             "config": {},
-            "extra": {},
+            "extra": {"ds": {"scale": 0.4, "offset": [60, 120]}},
             "version": 0.4,
         }
 
 
-def _sock(name, type_, shape=None):
-    s = {"name": name, "type": type_}
-    if shape is not None:
-        s["shape"] = shape
-    return s
-
-
 def build(kind: str) -> dict:
-    cfg = KINDS[kind]
+    t = TEMPLATES[kind]
     g = Graph()
 
-    # ---- loaders -----------------------------------------------------------
+    # ---- band 1: model chain ---------------------------------------------------
+    col = Column(0, 0)
     unet = g.node(
-        "UNETLoader", (0, 0), (315, 160), [], [_sock("MODEL", "MODEL")], [UNET_NAME, "default"]
+        "UNETLoader",
+        col,
+        (340, 90),
+        outputs=[sock("MODEL", "MODEL")],
+        widgets=[UNET_NAME, "default"],
     )
     clip = g.node(
         "CLIPLoader",
-        (0, 300),
-        (315, 180),
-        [],
-        [_sock("CLIP", "CLIP")],
-        [CLIP_NAME, "minimax", "default"],
+        col,
+        (340, 110),
+        outputs=[sock("CLIP", "CLIP")],
+        widgets=[CLIP_NAME, "minimax", "default"],
     )
-    vaev = g.node("VAELoader", (0, 600), (315, 110), [], [_sock("VAE", "VAE")], [VIDEO_VAE])
-    vaea = g.node("VAELoader", (0, 850), (315, 110), [], [_sock("VAE", "VAE")], [AUDIO_VAE])
+    vae_v = g.node(
+        "VAELoader",
+        col,
+        (340, 60),
+        outputs=[sock("VAE", "VAE")],
+        widgets=[VIDEO_VAE],
+        title="Video VAE",
+    )
+    vae_a = g.node(
+        "VAELoader",
+        col,
+        (340, 60),
+        outputs=[sock("VAE", "VAE")],
+        widgets=[AUDIO_VAE],
+        title="Audio VAE",
+    )
+    models = [unet, clip, vae_v, vae_a]
 
-    # ---- acceleration chain (UNET -> Spectrum -> Sage -> Sol-Attn -> preview)
+    x = g.right(*models) + GROUP_GAP
+    lora = g.node(
+        "Power Lora Loader (rgthree)",
+        (x, 0),
+        (480, 150),
+        inputs=[sock("model", "MODEL", dir=3), sock("clip", "CLIP", dir=3)],
+        outputs=[sock("MODEL", "MODEL", 3, dir=4), sock("CLIP", "CLIP", 3, dir=4)],
+        widgets=[
+            {},
+            {"type": "PowerLoraLoaderHeaderWidget"},
+            {"on": True, "lora": TURBO_LORA, "strength": 1, "strengthTwo": None},
+            {},
+            "",
+        ],
+        properties={"Show Strengths": "Single Strength", "Match": ""},
+    )
     spectrum = g.node(
         "SpectrumApplyMiniMaxH3",
-        (380, 0),
-        (315, 300),
-        [_sock("model", "MODEL")],
-        [_sock("MODEL", "MODEL")],
-        SPECTRUM_W,
+        (g.right(lora) + NODE_GAP, 0),
+        (340, 310),
+        inputs=[sock("model", "MODEL")],
+        outputs=[sock("MODEL", "MODEL")],
+        widgets=SPECTRUM_W,
     )
     sage = g.node(
         "PathchSageAttentionKJ",
-        (740, 0),
-        (315, 140),
-        [_sock("model", "MODEL")],
-        [_sock("MODEL", "MODEL")],
-        SAGE_W,
+        (g.right(spectrum) + NODE_GAP, 0),
+        (340, 90),
+        inputs=[sock("model", "MODEL")],
+        outputs=[sock("MODEL", "MODEL")],
+        widgets=SAGE_W,
     )
-    sparse = g.node(
-        "BlockSparseAttention",
-        (1100, 0),
-        (315, 340),
-        [_sock("model", "MODEL")],
-        [_sock("MODEL", "MODEL")],
-        SPARSE_W,
-    )
-    povr = g.node(
+    preview = g.node(
         "ModelPreviewOverrideKJ",
-        (1460, 0),
-        (315, 320),
-        [_sock("model", "MODEL"), _sock("vae", "VAE", 7), _sock("audio_vae", "VAE", 7)],
-        [_sock("MODEL", "MODEL")],
-        PREVIEW_OVR_W,
+        (g.right(sage) + NODE_GAP, 0),
+        (340, 230),
+        inputs=[sock("model", "MODEL"), sock("vae", "VAE", 7), sock("audio_vae", "VAE", 7)],
+        outputs=[sock("MODEL", "MODEL")],
+        widgets=PREVIEW_W,
     )
+    patches = [lora, spectrum, sage, preview]
 
-    # ---- h3-attention nodes ------------------------------------------------
+    x = g.right(*patches) + GROUP_GAP
     settings = g.node(
         "H3AttentionSettings",
-        (1460, 400),
-        (330, 580),
-        [],
-        [_sock("settings", "H3_ATTENTION_SETTINGS")],
-        cfg["settings_w"],
-    )
-    debug = g.node(
-        "H3AttentionDebug",
-        (1840, 400),
-        (330, 200),
-        [_sock("controller", "H3_ATTENTION_CONTROLLER")],
-        [_sock("debug_node", "H3_ATTENTION_DEBUG"), _sock("metrics_summary", "STRING")],
-        [True, True, cfg["debug_path"]],
+        (x, 0),
+        (360, 500),
+        outputs=[sock("settings", "H3_ATTENTION_SETTINGS")],
+        widgets=[t["settings"][k] for k in SETTINGS_ORDER],
     )
     controller = g.node(
         "H3AttentionController",
-        (1840, 0),
-        (330, 230),
-        [
-            _sock("model", "MODEL"),
-            _sock("settings", "H3_ATTENTION_SETTINGS"),
-            _sock("debug_node", "H3_ATTENTION_DEBUG"),
+        (g.right(settings) + NODE_GAP, 0),
+        (340, 130),
+        inputs=[
+            sock("model", "MODEL"),
+            sock("settings", "H3_ATTENTION_SETTINGS"),
+            sock("debug_node", "H3_ATTENTION_DEBUG"),
         ],
-        [_sock("model", "MODEL"), _sock("controller", "H3_ATTENTION_CONTROLLER")],
-        ["custom", "balanced"],
+        outputs=[sock("model", "MODEL"), sock("controller", "H3_ATTENTION_CONTROLLER")],
+        widgets=CONTROLLER_W,
     )
+    h3 = [settings, controller]
 
-    # ---- reference images --------------------------------------------------
-    ref_ids = []
-    for i, fname in enumerate(cfg["ref_images"]):
-        y = 1400 + 260 * i
-        ref_ids.append(
-            g.node(
-                "LoadImage",
-                (0, y),
-                (315, 150),
-                [],
-                [_sock("IMAGE", "IMAGE"), _sock("MASK", "MASK")],
-                [fname, "image"],
-            )
+    band1 = models + patches + h3
+    y2 = g.bottom(*band1) + 2 * GROUP_PAD + 40 + GROUP_HEADER + TITLE_H
+
+    # ---- band 2: generation ----------------------------------------------------
+    col = Column(0, y2)
+    refs = [
+        g.node(
+            "LoadImage",
+            col,
+            (340, 300),
+            outputs=[sock("IMAGE", "IMAGE"), sock("MASK", "MASK")],
+            widgets=[fname, "image"],
+            title=f"<Picture {i + 1}>",
         )
-
-    # ---- conditioning + latent --------------------------------------------
-    ref_inputs = [
-        _sock("clip", "CLIP"),
-        _sock("vae", "VAE", 7),
-        _sock("audio_vae", "VAE", 7),
+        for i, fname in enumerate(t["ref_images"])
     ]
-    for i in range(len(ref_ids)):
-        ref_inputs.append(_sock(f"ref_images.ref_image_{i}", "IMAGE", 7))
-        ref_inputs[-1]["label"] = f"ref_image_{i}"
+    col = Column(g.right(*refs) + NODE_GAP, y2)
+    resolution = g.node(
+        "ResolutionSelector",
+        col,
+        (320, 130),
+        outputs=[sock("width", "INT"), sock("height", "INT")],
+        widgets=RESOLUTION,
+        title="Resolution Selector (Size)",
+        showAdvanced=False,
+        **INPUT_COLOR,
+    )
+    duration = g.node(
+        "PrimitiveFloat",
+        col,
+        (320, 60),
+        outputs=[sock("FLOAT", "FLOAT")],
+        widgets=[DURATION_S],
+        title="Float (Duration seconds)",
+        **INPUT_COLOR,
+    )
+    frames = g.node(
+        "ComfyMathExpression",
+        col,
+        (320, 140),
+        inputs=[
+            sock("values.a", "FLOAT,INT,BOOLEAN", label="a"),
+            sock("values.b", "FLOAT,INT,BOOLEAN", 7, label="b"),
+        ],
+        outputs=[sock("FLOAT", "FLOAT"), sock("INT", "INT"), sock("BOOL", "BOOLEAN")],
+        widgets=[FRAMES_EXPR],
+        title=f"Seconds → frames ({FPS} fps)",
+    )
+    col = Column(g.right(resolution, duration, frames) + NODE_GAP, y2)
+    ref_inputs = [sock("clip", "CLIP"), sock("vae", "VAE", 7), sock("audio_vae", "VAE", 7)]
+    ref_inputs += [
+        sock(f"ref_images.ref_image_{i}", "IMAGE", 7, label=f"ref_image_{i}")
+        for i in range(len(refs))
+    ]
+    ref_inputs += [widget_sock("width", "INT"), widget_sock("height", "INT")]
+    ref_inputs += [widget_sock("length", "INT")]
     ref2v = g.node(
         "MiniMaxH3ReferenceToVideo",
-        (420, 1400),
-        (370, 360),
-        ref_inputs,
-        [_sock("CONDITIONING", "CONDITIONING"), _sock("LATENT", "LATENT")],
-        [cfg["prompt"], 1344, 768, 124, "match"],
+        col,
+        (420, 440),
+        inputs=ref_inputs,
+        outputs=[sock("CONDITIONING", "CONDITIONING"), sock("LATENT", "LATENT")],
+        widgets=[t["prompt"], WIDTH, HEIGHT, FRAMES, "match"],
     )
+    note = g.node(
+        "MarkdownNote", col, (420, 330), widgets=[NOTE], properties={}, color="#432", bgcolor="#653"
+    )
+    inputs = [*refs, resolution, duration, frames, ref2v, note]
 
-    # ---- sampling ----------------------------------------------------------
-    guider = g.node(
-        "BasicGuider",
-        (2260, 0),
-        (315, 130),
-        [_sock("model", "MODEL"), _sock("conditioning", "CONDITIONING")],
-        [_sock("GUIDER", "GUIDER")],
-    )
+    col = Column(g.right(*inputs) + GROUP_GAP, y2)
     sched = g.node(
         "BasicScheduler",
-        (2260, 200),
-        (315, 160),
-        [_sock("model", "MODEL")],
-        [_sock("SIGMAS", "SIGMAS")],
-        ["beta", 20, 1.0],
+        col,
+        (320, 110),
+        inputs=[sock("model", "MODEL")],
+        outputs=[sock("SIGMAS", "SIGMAS")],
+        widgets=["beta", TOTAL_STEPS, 1.0],
+        title="Total steps",
+    )
+    split = g.node(
+        "SplitSigmas",
+        col,
+        (320, 82),
+        inputs=[sock("sigmas", "SIGMAS")],
+        outputs=[sock("high_sigmas", "SIGMAS"), sock("low_sigmas", "SIGMAS")],
+        widgets=[PASS1_STEPS],
+        title="Pass 1 steps (split)",
     )
     noise = g.node(
-        "RandomNoise", (2260, 430), (315, 140), [], [_sock("NOISE", "NOISE")], [42, "fixed"]
+        "RandomNoise",
+        col,
+        (320, 90),
+        outputs=[sock("NOISE", "NOISE")],
+        widgets=[SEED, "fixed"],
+        title="Seed",
     )
-    select = g.node(
-        "KSamplerSelect",
-        (2260, 640),
-        (315, 100),
-        [],
-        [_sock("SAMPLER", "SAMPLER")],
-        ["res_multistep"],
-    )
-    sca = g.node(
-        "SamplerCustomAdvanced",
-        (2660, 200),
-        (330, 180),
-        [
-            _sock("noise", "NOISE"),
-            _sock("guider", "GUIDER"),
-            _sock("sampler", "SAMPLER"),
-            _sock("sigmas", "SIGMAS"),
-            _sock("latent_image", "LATENT"),
-        ],
-        [_sock("output", "LATENT"), _sock("denoised_output", "LATENT")],
-    )
+    steps = [sched, split, noise]
 
-    # ---- decode / save -----------------------------------------------------
+    def sampler_pass(x, label, sampler_name):
+        col = Column(x, y2)
+        guider = g.node(
+            "BasicGuider",
+            col,
+            (320, 60),
+            inputs=[sock("model", "MODEL"), sock("conditioning", "CONDITIONING")],
+            outputs=[sock("GUIDER", "GUIDER")],
+            title=f"{label} guider",
+        )
+        select = g.node(
+            "KSamplerSelect",
+            col,
+            (320, 60),
+            outputs=[sock("SAMPLER", "SAMPLER")],
+            widgets=[sampler_name],
+            title=f"{label} sampler",
+        )
+        sca = g.node(
+            "SamplerCustomAdvanced",
+            (g.right(guider, select) + NODE_GAP, y2),
+            (340, 280),
+            inputs=[
+                sock("noise", "NOISE"),
+                sock("guider", "GUIDER"),
+                sock("sampler", "SAMPLER"),
+                sock("sigmas", "SIGMAS"),
+                sock("latent_image", "LATENT"),
+            ],
+            outputs=[sock("output", "LATENT"), sock("denoised_output", "LATENT")],
+            title=label,
+        )
+        return guider, select, sca
+
+    guider1, select1, sca1 = sampler_pass(g.right(*steps) + GROUP_GAP, "Pass 1", "res_multistep")
+
+    col = Column(g.right(guider1, select1, sca1) + GROUP_GAP, y2)
+    separate = g.node(
+        "LTXVSeparateAVLatent",
+        col,
+        (320, 60),
+        inputs=[sock("av_latent", "LATENT")],
+        outputs=[sock("video_latent", "LATENT"), sock("audio_latent", "LATENT")],
+    )
+    upscaler = g.node(
+        "MinimaxH3LatentUpscaler3D",
+        col,
+        (400, 240),
+        inputs=[sock("latent", "*")],
+        outputs=[sock("latent", "*")],
+        widgets=UPSCALER_W,
+    )
+    concat = g.node(
+        "LTXVConcatAVLatent",
+        col,
+        (320, 60),
+        inputs=[sock("video_latent", "LATENT"), sock("audio_latent", "LATENT")],
+        outputs=[sock("latent", "LATENT")],
+    )
+    upscale = [separate, upscaler, concat]
+
+    guider2, select2, sca2 = sampler_pass(g.right(*upscale) + GROUP_GAP, "Pass 2", "euler")
+
+    col = Column(g.right(guider2, select2, sca2) + GROUP_GAP, y2)
     decode = g.node(
         "VAEDecode",
-        (3060, 0),
-        (315, 110),
-        [_sock("samples", "LATENT"), _sock("vae", "VAE")],
-        [_sock("IMAGE", "IMAGE")],
+        col,
+        (320, 60),
+        inputs=[sock("samples", "LATENT"), sock("vae", "VAE")],
+        outputs=[sock("IMAGE", "IMAGE")],
     )
     decode_a = g.node(
         "VAEDecodeAudio",
-        (3060, 260),
-        (315, 110),
-        [_sock("samples", "LATENT"), _sock("vae", "VAE")],
-        [_sock("AUDIO", "AUDIO")],
+        col,
+        (320, 60),
+        inputs=[sock("samples", "LATENT"), sock("vae", "VAE")],
+        outputs=[sock("AUDIO", "AUDIO")],
     )
     create = g.node(
         "CreateVideo",
-        (3440, 100),
-        (315, 250),
-        [_sock("images", "IMAGE"), _sock("audio", "AUDIO", 7)],
-        [_sock("VIDEO", "VIDEO")],
-        [24, "auto", "sRGB", "none"],
+        col,
+        (320, 160),
+        inputs=[sock("images", "IMAGE"), sock("audio", "AUDIO", 7)],
+        outputs=[sock("VIDEO", "VIDEO")],
+        widgets=[FPS, "auto", "sRGB", "none"],
     )
     save = g.node(
         "SaveVideo",
-        (3820, 100),
-        (330, 290),
-        [_sock("video", "VIDEO")],
-        [_sock("video", "VIDEO")],
-        [cfg["save_prefix"], "auto", "auto", "auto"],
+        (g.right(decode, decode_a, create) + NODE_GAP, y2),
+        (360, 400),
+        inputs=[sock("video", "VIDEO")],
+        outputs=[sock("video", "VIDEO")],
+        widgets=[t["save_prefix"], "auto", "auto", "auto"],
     )
-    prev = g.node("PreviewImage", (3060, 540), (315, 280), [_sock("images", "IMAGE")], [])
+    output = [decode, decode_a, create, save]
 
-    # ---- links -------------------------------------------------------------
-    g.link(unet, 0, spectrum, 0, "MODEL")
+    # ---- groups ---------------------------------------------------------------
+    g.group("1 · Models", models, PALE_BLUE)
+    g.group("2 · LoRA + speed patches", patches, BLUE)
+    g.group("3 · H3 Attention", h3, PURPLE)
+    g.group("4 · Inputs", inputs, YELLOW)
+    g.group("5 · Steps & seed", steps, CYAN)
+    g.group("6 · Pass 1 · H3-controlled", [guider1, select1, sca1], GREEN)
+    g.group(f"7 · Latent upscale ×{UPSCALE}", upscale, BROWN)
+    g.group("8 · Pass 2 · refine on plain model", [guider2, select2, sca2], GREEN)
+    g.group("9 · Output", output, GREY)
+
+    # ---- links ----------------------------------------------------------------
+    # model chain: UNET -> LoRA -> Spectrum -> Sage -> preview -> H3
+    g.link(unet, 0, lora, 0, "MODEL")
+    g.link(lora, 0, spectrum, 0, "MODEL")
     g.link(spectrum, 0, sage, 0, "MODEL")
-    g.link(sage, 0, sparse, 0, "MODEL")
-    g.link(sparse, 0, povr, 0, "MODEL")
-    g.link(povr, 0, controller, 0, "MODEL")
-    g.link(vaev, 0, povr, 1, "VAE")
+    g.link(sage, 0, preview, 0, "MODEL")
+    g.link(vae_v, 0, preview, 1, "VAE")
+    g.link(preview, 0, controller, 0, "MODEL")
     g.link(settings, 0, controller, 1, "H3_ATTENTION_SETTINGS")
-    g.link(debug, 0, controller, 2, "H3_ATTENTION_DEBUG")
-    # debug.controller stays unconnected (avoids a cycle: Debug is OUTPUT_NODE)
 
+    # conditioning + empty AV latent
     g.link(clip, 0, ref2v, 0, "CLIP")
-    g.link(vaev, 0, ref2v, 1, "VAE")
-    g.link(vaea, 0, ref2v, 2, "VAE")
-    for i, lid in enumerate(ref_ids):
-        g.link(lid, 0, ref2v, 3 + i, "IMAGE")
+    g.link(vae_v, 0, ref2v, 1, "VAE")
+    g.link(vae_a, 0, ref2v, 2, "VAE")
+    for i, ref in enumerate(refs):
+        g.link(ref, 0, ref2v, 3 + i, "IMAGE")
+    first_widget = 3 + len(refs)
+    g.link(resolution, 0, ref2v, first_widget, "INT")
+    g.link(resolution, 1, ref2v, first_widget + 1, "INT")
+    g.link(duration, 0, frames, 0, "FLOAT")
+    g.link(frames, 1, ref2v, first_widget + 2, "INT")
 
-    g.link(controller, 0, guider, 0, "MODEL")
-    g.link(ref2v, 0, guider, 1, "CONDITIONING")
+    # sigmas: one schedule, split between the passes
     g.link(controller, 0, sched, 0, "MODEL")
+    g.link(sched, 0, split, 0, "SIGMAS")
 
-    g.link(noise, 0, sca, 0, "NOISE")
-    g.link(guider, 0, sca, 1, "GUIDER")
-    g.link(select, 0, sca, 2, "SAMPLER")
-    g.link(sched, 0, sca, 3, "SIGMAS")
-    g.link(ref2v, 1, sca, 4, "LATENT")
+    # pass 1: H3-controlled model, high sigmas, fresh AV latent
+    g.link(controller, 0, guider1, 0, "MODEL")
+    g.link(ref2v, 0, guider1, 1, "CONDITIONING")
+    g.link(noise, 0, sca1, 0, "NOISE")
+    g.link(guider1, 0, sca1, 1, "GUIDER")
+    g.link(select1, 0, sca1, 2, "SAMPLER")
+    g.link(split, 0, sca1, 3, "SIGMAS")
+    g.link(ref2v, 1, sca1, 4, "LATENT")
 
-    g.link(sca, 0, decode, 0, "LATENT")
-    g.link(sca, 0, decode_a, 0, "LATENT")
-    g.link(vaev, 0, decode, 1, "VAE")
-    g.link(vaea, 0, decode_a, 1, "VAE")
+    # upscale the video half of pass 1's x0 prediction, keep the audio half
+    g.link(sca1, 1, separate, 0, "LATENT")
+    g.link(separate, 0, upscaler, 0, "LATENT")
+    g.link(upscaler, 0, concat, 0, "LATENT")
+    g.link(separate, 1, concat, 1, "LATENT")
 
+    # pass 2: plain LoRA model, low sigmas
+    g.link(lora, 0, guider2, 0, "MODEL")
+    g.link(ref2v, 0, guider2, 1, "CONDITIONING")
+    g.link(noise, 0, sca2, 0, "NOISE")
+    g.link(guider2, 0, sca2, 1, "GUIDER")
+    g.link(select2, 0, sca2, 2, "SAMPLER")
+    g.link(split, 1, sca2, 3, "SIGMAS")
+    g.link(concat, 0, sca2, 4, "LATENT")
+
+    # decode + save
+    g.link(sca2, 1, decode, 0, "LATENT")
+    g.link(vae_v, 0, decode, 1, "VAE")
+    g.link(sca2, 1, decode_a, 0, "LATENT")
+    g.link(vae_a, 0, decode_a, 1, "VAE")
     g.link(decode, 0, create, 0, "IMAGE")
     g.link(decode_a, 0, create, 1, "AUDIO")
     g.link(create, 0, save, 0, "VIDEO")
-    g.link(decode, 0, prev, 0, "IMAGE")
 
-    slug = f"h3-attention-{kind.replace('_', '-')}"
-    return g.render(slug)
+    return g.render(f"h3-attention-{kind.replace('_', '-')}")
 
 
-def main() -> None:
-    OUT_DIR.mkdir(exist_ok=True)
-    for kind in KINDS:
-        wf = build(kind)
-        path = OUT_DIR / KINDS[kind]["out_name"]
-        path.write_text(json.dumps(wf, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(
-            f"wrote {path.relative_to(ROOT)} ({len(wf['nodes'])} nodes, {len(wf['links'])} links)"
-        )
+def render(kind: str) -> str:
+    """The exact file content of one template."""
+    return json.dumps(build(kind), indent=2, ensure_ascii=False) + "\n"
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--check", action="store_true", help="only verify that the committed JSON is up to date"
+    )
+    args = parser.parse_args(argv)
+
+    stale = []
+    for kind, spec in TEMPLATES.items():
+        path = OUT_DIR / spec["out_name"]
+        text = render(kind)
+        if args.check:
+            if not path.is_file() or path.read_text(encoding="utf-8") != text:
+                stale.append(path.relative_to(ROOT))
+            continue
+        OUT_DIR.mkdir(exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        wf = json.loads(text)
+        print(f"wrote {path.relative_to(ROOT)}: {len(wf['nodes'])} nodes, {len(wf['links'])} links")
+    if stale:
+        print("stale (run python tools/generate_workflows.py):", *stale, sep="\n  ")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
