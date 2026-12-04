@@ -235,12 +235,3 @@ class H3AttentionSettingsNode:
         config.debug_log_interval = debug_log_interval
 
         return (config.to_dict(),)
-
-
-NODE_CLASS_MAPPINGS = {
-    "H3AttentionSettings": H3AttentionSettingsNode,
-}
-
-NODE_DISPLAY_NAME_MAPPINGS = {
-    "H3AttentionSettings": "H3 Attention Settings",
-}

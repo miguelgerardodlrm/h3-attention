@@ -1,16 +1,30 @@
 """
 H3 Attention Debug Node for ComfyUI.
 
-Captures and visualizes attention metrics during generation.
+Prints, summarizes and saves the attention metrics of an H3 Attention
+Controller. The controller records metrics only while ``debug_attention`` or
+``adaptive_mode`` is enabled (H3 Attention Settings).
+
+Two ways to wire it:
+
+* ``debug_node`` output -> Controller ``debug_node`` input: prints one line per
+  recorded metric while sampling and, with ``save_to_file``, rewrites the JSON
+  file after each one. Its ``metrics_summary`` is computed before sampling.
+* Controller ``controller`` output -> ``controller`` input, plus any output
+  produced after sampling (e.g. the sampler's LATENT) -> ``trigger``: the node
+  then runs once generation has finished, so the summary covers that run.
 """
 
 import json
-from typing import Dict, Any, Tuple, List, Optional
+import logging
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from ..h3_attention import H3AttentionController, AttentionMetrics
 except ImportError:  # installed as a top-level package (pip)
     from h3_attention import H3AttentionController, AttentionMetrics
+
+logger = logging.getLogger(__name__)
 
 
 class H3AttentionDebugNode:
@@ -23,7 +37,6 @@ class H3AttentionDebugNode:
 
     def __init__(self):
         self._controller: Optional[H3AttentionController] = None
-        self._captured_metrics: List[Dict] = []
         self._log_to_console = True
         self._save_to_file = False
         self._output_path = "h3_attention_metrics.json"
@@ -46,6 +59,13 @@ class H3AttentionDebugNode:
                     "STRING",
                     {"default": "h3_attention_metrics.json", "tooltip": "Output file path"},
                 ),
+                "trigger": (
+                    "*",
+                    {
+                        "tooltip": "Optional: connect any output produced after sampling so "
+                        "this node runs when generation has finished."
+                    },
+                ),
             },
         }
 
@@ -61,29 +81,36 @@ class H3AttentionDebugNode:
         log_to_console: bool = True,
         save_to_file: bool = False,
         output_path: str = "h3_attention_metrics.json",
+        trigger: Any = None,
     ) -> Tuple[Any, str]:
-        """Setup debug node."""
-
-        if controller is not None:
-            self.register_controller(controller)
+        """Register the controller and report what it has recorded so far."""
+        del trigger  # only orders this node after whatever produced it
 
         self._log_to_console = log_to_console
         self._save_to_file = save_to_file
         self._output_path = output_path
 
+        if controller is not None:
+            self.register_controller(controller)
+
         summary = self.get_summary()
+        if self._save_to_file and self.get_metrics_history():
+            self.save_metrics()
+        if self._log_to_console and self._controller is not None:
+            print(f"[H3-Attention] summary: {summary}")
 
         return (self, summary)
 
     def register_controller(self, controller: H3AttentionController):
-        """Register controller for metrics capture."""
+        """Print (and optionally save) every metric the controller records."""
         self._controller = controller
-        # Hook into controller's record_metrics
+        if getattr(controller, "_h3_debug_node", None) is self:
+            return  # already hooked: hooking twice would print every line twice
+        controller._h3_debug_node = self
         original_record = controller.record_metrics
 
         def hooked_record(metrics: AttentionMetrics):
             original_record(metrics)
-            self._captured_metrics.append(metrics.to_dict())
             if self._log_to_console:
                 print(
                     f"[H3-Attention] step={metrics.step:3d} "
@@ -93,6 +120,11 @@ class H3AttentionDebugNode:
                     f"temp_aff={metrics.temporal_affinity:.3f} "
                     f"bias={metrics.applied_bias_mean:.3f}"
                 )
+            if self._save_to_file:
+                try:
+                    self.save_metrics()
+                except OSError:
+                    logger.warning("h3-attention: could not write %s", self._output_path)
 
         controller.record_metrics = hooked_record
 
@@ -102,27 +134,26 @@ class H3AttentionDebugNode:
             return json.dumps({"error": "No controller registered"}, indent=2)
 
         summary = self._controller.get_metrics_summary()
+        if not summary:
+            summary = {
+                "steps_recorded": 0,
+                "note": "metrics are recorded only with debug_attention or adaptive_mode enabled",
+            }
         return json.dumps(summary, indent=2)
 
     def get_metrics_history(self) -> List[Dict]:
-        """Get full metrics history."""
-        return self._captured_metrics.copy()
+        """Metrics of the controller's current (or last) sampling run."""
+        if self._controller is None:
+            return []
+        return [m.to_dict() for m in self._controller.state.metrics_history]
 
     def save_metrics(self, path: Optional[str] = None):
         """Save metrics to file."""
         path = path or self._output_path
-        with open(path, "w") as f:
-            json.dump(self._captured_metrics, f, indent=2)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.get_metrics_history(), f, indent=2)
 
     def clear(self):
-        """Clear captured metrics."""
-        self._captured_metrics.clear()
-
-
-NODE_CLASS_MAPPINGS = {
-    "H3AttentionDebug": H3AttentionDebugNode,
-}
-
-NODE_DISPLAY_NAME_MAPPINGS = {
-    "H3AttentionDebug": "H3 Attention Debug",
-}
+        """Clear the controller's recorded metrics."""
+        if self._controller is not None:
+            self._controller.state.metrics_history.clear()

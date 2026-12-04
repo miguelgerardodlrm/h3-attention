@@ -29,6 +29,15 @@ except ImportError:  # installed as a top-level package (pip)
 
 logger = logging.getLogger(__name__)
 
+STRENGTHS = (
+    "reference_strength",
+    "identity_lock",
+    "prompt_adherence",
+    "temporal_lock",
+    "subject_separation",
+    "audio_strength",
+)
+
 
 class H3AttentionControllerNode:
     """
@@ -44,11 +53,19 @@ class H3AttentionControllerNode:
                 "model": ("MODEL",),
                 "preset": (
                     list(PRESETS.keys()) + ["custom"],
-                    {"default": "maximum_coherence"},
+                    {
+                        "default": "maximum_coherence",
+                        "tooltip": "Configuration when no Settings node is connected "
+                        "(a connected Settings node always wins).",
+                    },
                 ),
                 "schedule": (
                     list(SCHEDULE_PRESETS.keys()) + ["none"],
-                    {"default": "balanced"},
+                    {
+                        "default": "balanced",
+                        "tooltip": "Per-phase strengths. A schedule replaces the six strengths "
+                        "of the preset/Settings at every step; 'none' keeps them as set.",
+                    },
                 ),
             },
             "optional": {
@@ -72,13 +89,26 @@ class H3AttentionControllerNode:
     ) -> Tuple[Any, H3AttentionController]:
         """Install attention controller on model (native ComfyUI path)."""
 
-        # Config: explicit Settings node wins when preset == "custom".
-        if preset == "custom" and settings is not None:
+        if settings is not None:
             config = AttentionControlConfig.from_dict(settings)
         else:
+            if preset not in PRESETS:
+                logger.warning(
+                    "h3-attention: preset %r needs a connected Settings node; "
+                    "using maximum_coherence",
+                    preset,
+                )
             config = PRESETS.get(preset, PRESETS["maximum_coherence"]).copy()
 
         schedule_obj = None if schedule == "none" else SCHEDULE_PRESETS.get(schedule)
+        if schedule_obj is not None and schedule_obj.phases:
+            logger.info(
+                "h3-attention: schedule %r sets %s per denoising phase; the configured "
+                "values (%s) are not used. Choose schedule 'none' to keep them.",
+                schedule,
+                ", ".join(STRENGTHS),
+                ", ".join(f"{getattr(config, k):g}" for k in STRENGTHS),
+            )
 
         controller = H3AttentionController(config=config, schedule=schedule_obj)
 
@@ -101,21 +131,4 @@ class H3AttentionControllerNode:
         if debug_node is not None and hasattr(debug_node, "register_controller"):
             debug_node.register_controller(controller)
 
-        # Store controller reference on the patched model for introspection
-        try:
-            if not hasattr(patched, "_h3_attention_controllers"):
-                patched._h3_attention_controllers = []
-            patched._h3_attention_controllers.append(controller)
-        except Exception:  # pragma: no cover - attribute storage is best effort
-            pass
-
         return (patched, controller)
-
-
-NODE_CLASS_MAPPINGS = {
-    "H3AttentionController": H3AttentionControllerNode,
-}
-
-NODE_DISPLAY_NAME_MAPPINGS = {
-    "H3AttentionController": "H3 Attention Controller",
-}
