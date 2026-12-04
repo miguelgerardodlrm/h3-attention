@@ -5,10 +5,11 @@ Tests for the ComfyUI nodes (comfyui_nodes/), run without ComfyUI installed.
 import json
 import logging
 
+from test_native import FakeDiffusion, FakeModelPatcher
+
 from comfyui_nodes.controller_node import H3AttentionControllerNode
 from comfyui_nodes.debug_node import H3AttentionDebugNode
 from h3_attention import PRESETS, AttentionControlConfig, AttentionMetrics, H3AttentionController
-from test_native import FakeDiffusion, FakeModelPatcher
 
 
 def metric(step: int = 0) -> AttentionMetrics:
