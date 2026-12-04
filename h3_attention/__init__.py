@@ -11,33 +11,32 @@ without retraining, targeting:
 """
 
 from .config import PRESETS
-from .controller import H3AttentionController, AttentionControlConfig
+from .controller import AttentionControlConfig, H3AttentionController
 
 try:
-    # Requires diffusers (present in offline/Diffusers deployments and tests).
-    # ComfyUI runtimes may not have diffusers installed — never hard-fail.
-    from .processor import H3ControlledAttnProcessor, H3AttnProcessorWrapper
+    # Requires diffusers; ComfyUI runtimes may not have it — never hard-fail.
+    from .processor import H3ControlledAttnProcessor
 except ImportError:  # pragma: no cover - environment dependent
     H3ControlledAttnProcessor = None
-    H3AttnProcessorWrapper = None
 
-from .scheduler import AttentionSchedule, SchedulePhase, PhaseConfig, SCHEDULE_PRESETS
-from .metrics import (
-    AttentionMetrics,
-    compute_attention_metrics,
-    compute_reference_affinity,
-    compute_prompt_affinity,
-    compute_temporal_affinity,
-    compute_subject_separation,
-    aggregate_metrics,
-)
 from .comfyui import (
+    MAX_CONTROLLED_SEQ,
+    install_comfyui,
     install_controller_on_model,
     remove_controller_from_model,
-    install_comfyui,
-    MAX_CONTROLLED_SEQ,
+)
+from .layout import PackedSequenceLayout, layout_from_packed
+from .metrics import (
+    AttentionMetrics,
+    aggregate_metrics,
+    compute_attention_metrics,
+    compute_prompt_affinity,
+    compute_reference_affinity,
+    compute_subject_separation,
+    compute_temporal_affinity,
 )
 from .native import NativeBiasPlanner, make_controlled_attention
+from .scheduler import SCHEDULE_PRESETS, AttentionSchedule, PhaseConfig, SchedulePhase
 
 __version__ = "0.1.0"
 
@@ -45,7 +44,8 @@ __all__ = [
     "H3AttentionController",
     "AttentionControlConfig",
     "H3ControlledAttnProcessor",
-    "H3AttnProcessorWrapper",
+    "PackedSequenceLayout",
+    "layout_from_packed",
     "AttentionSchedule",
     "SchedulePhase",
     "PhaseConfig",

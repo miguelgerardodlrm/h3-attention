@@ -181,6 +181,29 @@ class TestAttentionSchedule:
             == schedule.phases[SchedulePhase.EARLY].reference_strength
         )
 
+    def test_disabled_schedule_has_no_phases(self):
+        schedule = SCHEDULE_PRESETS["disabled"]
+        assert schedule.phases == {}
+        assert schedule.get_config_at_step(3, 8) == {}
+        assert schedule.get_config_at_ratio(0.5) == {}
+        restored = AttentionSchedule.from_dict(schedule.to_dict())
+        assert restored.phases == {}
+
+    def test_default_phases_are_not_shared(self):
+        schedule = AttentionSchedule()
+        schedule.phases[SchedulePhase.EARLY].reference_strength = 0.99
+        assert AttentionSchedule().phases[SchedulePhase.EARLY].reference_strength != 0.99
+
+    def test_serialization_keeps_phase_boundaries(self):
+        schedule = AttentionSchedule.linear_decay(
+            start={"reference_strength": 0.5}, end={"reference_strength": 0.1}
+        )
+        restored = AttentionSchedule.from_dict(schedule.to_dict())
+        for phase, config in schedule.phases.items():
+            r = restored.phases[phase]
+            assert (r.start_ratio, r.end_ratio) == (config.start_ratio, config.end_ratio)
+        assert restored.get_config_at_step(3, 4)["reference_strength"] == 0.1
+
 
 class TestPhaseConfig:
     """Tests for PhaseConfig."""

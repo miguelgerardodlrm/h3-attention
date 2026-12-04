@@ -1,277 +1,112 @@
 """
-Integration tests for H3 Attention Control with real model (requires GPU and model).
+End-to-end tests of the Diffusers path on the real MiniMax H3 Ref2VA pipeline.
 
-Run with: pytest tests/test_integration.py -v -k "not slow" or with --run-slow for full tests.
+Skipped unless pytest gets --run-slow. They also need CUDA, diffusers with
+MiniMax H3 support and the Diffusers weights: $H3_MODEL_PATH, a local folder or
+a Hub id (default MiniMaxAI/MiniMax-H3).
 """
+
+import os
 
 import pytest
 import torch
-from pathlib import Path
 
 from h3_attention import (
-    H3AttentionController,
-    AttentionControlConfig,
     PRESETS,
-    AttentionSchedule,
     SCHEDULE_PRESETS,
+    AttentionControlConfig,
+    H3ControlledAttnProcessor,
     install_controller_on_model,
-    compute_reference_affinity,
+    remove_controller_from_model,
 )
 
+pytestmark = [
+    pytest.mark.slow,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available"),
+]
 
-# Skip if no CUDA
-cuda_available = torch.cuda.is_available()
-MODEL_PATH = "/path/to/MiniMax-H3"  # Set via env or config
+MODEL_PATH = os.environ.get("H3_MODEL_PATH", "MiniMaxAI/MiniMax-H3")
+STEPS = 6  # num_inference_steps: STEPS - 1 transformer forwards
+FRAMES = 22  # 17 * n + 5
 
 
-@pytest.mark.skipif(not cuda_available, reason="CUDA not available")
-@pytest.mark.slow
-class TestIntegration:
-    """Integration tests with real H3 model."""
+@pytest.fixture(scope="module")
+def pipe():
+    pytest.importorskip("diffusers.modular_pipelines.minimax_h3")
+    from diffusers import ModularPipeline
 
-    @classmethod
-    def setup_class(cls):
-        """Load model once for all tests."""
-        try:
-            from diffusers.modular_pipelines import MiniMaxH3Ref2VABlocks
+    pipe = ModularPipeline.from_pretrained(MODEL_PATH, workflow="ref2va")
+    pipe.load_components(dtype=torch.bfloat16)
+    return pipe.to("cuda")
 
-            cls.pipe = MiniMaxH3Ref2VABlocks().init_pipeline(MODEL_PATH)
-            cls.pipe.load_components(dtype=torch.bfloat16)
-            cls.pipe.to("cuda")
-            cls.model_loaded = True
-        except Exception as e:
-            cls.model_loaded = False
-            cls.load_error = str(e)
 
-    def test_model_loaded(self):
-        """Verify model loaded successfully."""
-        if not self.model_loaded:
-            pytest.skip(f"Model not loaded: {self.load_error}")
-        assert hasattr(self.pipe, "transformer_ref")
+@pytest.fixture(scope="module")
+def references():
+    from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3ImageReference
 
-    def test_controller_install_uninstall(self):
-        """Test controller can be installed and uninstalled."""
-        if not self.model_loaded:
-            pytest.skip("Model not loaded")
+    image = torch.rand(3, 512, 512, generator=torch.Generator().manual_seed(0))
+    return [MiniMaxH3ImageReference(image=image)]
 
-        config = AttentionControlConfig(reference_strength=0.3)
-        controller = H3AttentionController(config=config)
 
-        # Install
-        controller.install(self.pipe.transformer_ref)
-        assert controller._installed_transformer is self.pipe.transformer_ref
+def generate(pipe, references, seed=0):
+    return pipe(
+        prompt="The person from the reference walks through a garden",
+        references=references,
+        num_frames=FRAMES,
+        num_inference_steps=STEPS,
+        generator=torch.Generator().manual_seed(seed),
+        output_type="pt",
+        output="videos",
+    )
 
-        # Uninstall
+
+def controlled_processors(pipe):
+    return [
+        block.attn.processor
+        for block in pipe.transformer_ref.transformer_blocks
+        if isinstance(block.attn.processor, H3ControlledAttnProcessor)
+    ]
+
+
+def test_install_and_remove(pipe):
+    blocks = pipe.transformer_ref.transformer_blocks
+    originals = [block.attn.processor for block in blocks]
+
+    controller = install_controller_on_model(pipe, preset="maximum_coherence")
+    assert len(controlled_processors(pipe)) == len(blocks)
+
+    remove_controller_from_model(pipe, controller)
+    assert [block.attn.processor for block in blocks] == originals
+    assert not pipe.transformer_ref._forward_pre_hooks
+
+
+def test_inactive_control_keeps_the_output(pipe, references):
+    baseline = generate(pipe, references)
+    controller = install_controller_on_model(pipe, config=AttentionControlConfig())
+    try:
+        assert torch.allclose(generate(pipe, references), baseline, atol=1e-3)
+    finally:
         controller.uninstall()
-        assert controller._installed_transformer is None
 
-    def test_controller_with_preset(self):
-        """Test controller with preset config."""
-        if not self.model_loaded:
-            pytest.skip("Model not loaded")
 
-        controller = H3AttentionController(preset="reference_only")
-        controller.install(self.pipe.transformer_ref)
+def test_control_changes_the_output_and_follows_the_steps(pipe, references):
+    baseline = generate(pipe, references)
+    config = PRESETS["maximum_coherence"].copy()
+    config.debug_attention = True
+    controller = install_controller_on_model(
+        pipe, config=config, schedule=SCHEDULE_PRESETS["balanced"]
+    )
+    try:
+        controlled = generate(pipe, references)
+        first_run = controller.state.run
+        assert (controller.state.step, controller.state.total_steps) == (STEPS - 2, STEPS - 1)
+        assert len(controller.state.metrics_history) == STEPS - 1
 
-        assert controller.config.reference_strength > 0
+        generate(pipe, references, seed=1)  # the next call starts a new run
+        assert controller.state.run == first_run + 1
+        assert len(controller.state.metrics_history) == STEPS - 1
+        assert not any(p._warned for p in controlled_processors(pipe))  # no fallback
+    finally:
         controller.uninstall()
 
-    def test_context_manager(self):
-        """Test context manager patching."""
-        if not self.model_loaded:
-            pytest.skip("Model not loaded")
-
-        config = AttentionControlConfig(identity_lock=0.3)
-        controller = H3AttentionController(config=config)
-
-        with controller.patch(self.pipe.transformer_ref):
-            assert controller._installed_transformer is self.pipe.transformer_ref
-
-        assert controller._installed_transformer is None
-
-    def test_generation_with_control(self):
-        """Test actual generation with attention control."""
-        if not self.model_loaded:
-            pytest.skip("Model not loaded")
-
-        # Simple text-only generation for speed
-        prompt = "A person walking in a park"
-
-        config = AttentionControlConfig(
-            reference_strength=0.2,
-            prompt_adherence=0.3,
-        )
-        controller = H3AttentionController(config=config)
-
-        generator = torch.Generator("cuda").manual_seed(42)
-
-        with controller.patch(self.pipe.transformer_ref):
-            result = self.pipe(
-                prompt=prompt,
-                references=[],
-                num_frames=50,  # Short for testing
-                num_inference_steps=10,  # Few steps for testing
-                generator=generator,
-            )
-
-        assert "videos" in result
-        assert result["videos"] is not None
-        assert len(result["videos"]) > 0
-
-    def test_metrics_collection(self):
-        """Test metrics are collected during generation."""
-        if not self.model_loaded:
-            pytest.skip("Model not loaded")
-
-        config = AttentionControlConfig(
-            reference_strength=0.3,
-            debug_attention=True,
-        )
-        controller = H3AttentionController(config=config)
-
-        prompt = "A person walking"
-        generator = torch.Generator("cuda").manual_seed(42)
-
-        with controller.patch(self.pipe.transformer_ref):
-            _ = self.pipe(
-                prompt=prompt,
-                references=[],
-                num_frames=50,
-                num_inference_steps=5,
-                generator=generator,
-            )
-
-        # Check metrics were recorded
-        assert len(controller.state.metrics_history) > 0
-        summary = controller.get_metrics_summary()
-        assert "avg_reference_affinity" in summary
-
-    def test_schedule_integration(self):
-        """Test attention schedule during generation."""
-        if not self.model_loaded:
-            pytest.skip("Model not loaded")
-
-        schedule = SCHEDULE_PRESETS["balanced"]
-        config = PRESETS["maximum_coherence"].copy()
-        controller = H3AttentionController(config=config, schedule=schedule)
-
-        prompt = "A person walking"
-        generator = torch.Generator("cuda").manual_seed(42)
-
-        with controller.patch(self.pipe.transformer_ref):
-            _ = self.pipe(
-                prompt=prompt,
-                references=[],
-                num_frames=50,
-                num_inference_steps=10,
-                generator=generator,
-            )
-
-        # Verify schedule was applied (config should have changed during generation)
-        # The final config should reflect late-phase values
-        assert controller.state.step > 0
-
-
-@pytest.mark.skipif(not cuda_available, reason="CUDA not available")
-@pytest.mark.slow
-class TestRef2VAIntegration:
-    """Integration tests specific to Ref2VA variant."""
-
-    @classmethod
-    def setup_class(cls):
-        """Load Ref2VA model."""
-        try:
-            from diffusers.modular_pipelines import MiniMaxH3Ref2VABlocks
-            from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3ImageReference
-
-            cls.pipe = MiniMaxH3Ref2VABlocks().init_pipeline(MODEL_PATH)
-            cls.pipe.load_components(dtype=torch.bfloat16)
-            cls.pipe.to("cuda")
-            cls.MiniMaxH3ImageReference = MiniMaxH3ImageReference
-            cls.model_loaded = True
-        except Exception as e:
-            cls.model_loaded = False
-            cls.load_error = str(e)
-
-    def test_ref2va_with_references(self):
-        """Test Ref2VA with image references."""
-        if not self.model_loaded:
-            pytest.skip("Model not loaded")
-
-        # Create dummy reference
-        ref_img = torch.randn(3, 512, 512)
-        reference = self.MiniMaxH3ImageReference(image=ref_img)
-
-        config = AttentionControlConfig(
-            reference_strength=0.4,
-            identity_lock=0.3,
-        )
-        controller = H3AttentionController(config=config)
-
-        generator = torch.Generator("cuda").manual_seed(42)
-
-        with controller.patch(self.pipe.transformer_ref):
-            result = self.pipe(
-                prompt="The person from the reference walks in a garden",
-                references=[reference],
-                num_frames=50,
-                num_inference_steps=10,
-                generator=generator,
-            )
-
-        assert "videos" in result
-
-    def test_reference_affinity_with_real_refs(self):
-        """Test reference affinity metric with real references."""
-        if not self.model_loaded:
-            pytest.skip("Model not loaded")
-
-        ref_img = torch.randn(3, 512, 512)
-        reference = self.MiniMaxH3ImageReference(image=ref_img)
-
-        config = AttentionControlConfig(
-            reference_strength=0.5,
-            debug_attention=True,
-        )
-        controller = H3AttentionController(config=config)
-
-        generator = torch.Generator("cuda").manual_seed(42)
-
-        with controller.patch(self.pipe.transformer_ref):
-            _ = self.pipe(
-                prompt="The person from the reference dances",
-                references=[reference],
-                num_frames=50,
-                num_inference_steps=5,
-                generator=generator,
-            )
-
-        # Check reference affinity is being measured
-        summary = controller.get_metrics_summary()
-        assert "avg_reference_affinity" in summary
-        # With reference_strength=0.5, we expect some measurable affinity
-        assert summary["avg_reference_affinity"] >= 0.0
-
-
-def test_install_controller_convenience():
-    """Test convenience function."""
-    from h3_attention import install_controller_on_model, remove_controller_from_model
-
-    mock_model = Mock()
-    mock_model.transformer = Mock()
-    mock_model.transformer.transformer_blocks = []
-
-    controller = install_controller_on_model(mock_model, preset="reference_only")
-    assert controller is not None
-    assert controller.config.reference_strength > 0
-
-    remove_controller_from_model(mock_model, controller)
-    assert controller._installed_transformer is None
-
-
-# Mock for testing without model
-from unittest.mock import Mock
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v", "--run-slow"])
+    assert not torch.allclose(controlled, baseline, atol=1e-3)

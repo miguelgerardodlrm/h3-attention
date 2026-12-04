@@ -40,7 +40,12 @@ class H3AttentionSettingsNode:
                 ),
                 "reference_boost_mode": (
                     ["additive", "multiplicative"],
-                    {"default": "additive", "tooltip": "How to apply reference boost"},
+                    {
+                        "default": "additive",
+                        "tooltip": "additive: add the strength to the attention logits of "
+                        "reference tokens; multiplicative: multiply their attention "
+                        "probability by (1 + strength)",
+                    },
                 ),
                 # Identity Lock
                 "identity_lock": (
@@ -235,12 +240,3 @@ class H3AttentionSettingsNode:
         config.debug_log_interval = debug_log_interval
 
         return (config.to_dict(),)
-
-
-NODE_CLASS_MAPPINGS = {
-    "H3AttentionSettings": H3AttentionSettingsNode,
-}
-
-NODE_DISPLAY_NAME_MAPPINGS = {
-    "H3AttentionSettings": "H3 Attention Settings",
-}

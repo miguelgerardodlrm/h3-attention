@@ -4,10 +4,9 @@ Attention Schedule for timestep-dependent control.
 Allows configuring different control strengths at different denoising phases.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, Any, Optional, List
 from enum import Enum
-import torch
 
 
 class SchedulePhase(str, Enum):
@@ -90,15 +89,22 @@ class AttentionSchedule:
     - Late: moderate reference + strong temporal/video consistency
     """
 
-    phases: Dict[SchedulePhase, PhaseConfig] = field(default_factory=dict)
+    phases: Optional[Dict[SchedulePhase, PhaseConfig]] = None
+    """Phase table; ``None`` means DEFAULT_PHASES, ``{}`` means no schedule."""
+
     custom_phases: List[PhaseConfig] = field(default_factory=list)
 
     def __post_init__(self):
-        if not self.phases:
-            self.phases = DEFAULT_PHASES.copy()
+        if self.phases is None:
+            # Own copies, so editing this schedule never edits DEFAULT_PHASES.
+            self.phases = {k: replace(v) for k, v in DEFAULT_PHASES.items()}
 
     def get_config_at_step(self, step: int, total_steps: int) -> Dict[str, float]:
-        """Get interpolated config for current step."""
+        """Strengths of the phase containing ``step / total_steps``.
+
+        The phase values replace the six strengths as they are (no
+        interpolation inside a phase). Returns ``{}`` when no phase applies.
+        """
         if total_steps <= 0:
             return {}
 
@@ -119,13 +125,6 @@ class AttentionSchedule:
 
         if active_phase is None:
             return {}
-
-        # Interpolate within phase
-        phase_progress = (ratio - active_phase.start_ratio) / max(
-            1e-6, active_phase.end_ratio - active_phase.start_ratio
-        )
-        phase_progress = max(0.0, min(1.0, phase_progress))
-
         return active_phase.to_dict()
 
     def get_config_at_ratio(self, ratio: float) -> Dict[str, float]:
@@ -145,25 +144,34 @@ class AttentionSchedule:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AttentionSchedule":
-        """Create schedule from dictionary."""
-        phases = {}
-        for phase_name, config_data in data.get("phases", {}).items():
-            phase = SchedulePhase(phase_name)
-            phases[phase] = PhaseConfig(**config_data)
+        """Create schedule from dictionary (no ``phases`` key: default phases)."""
+        phases = None
+        if "phases" in data:
+            phases = {
+                SchedulePhase(name): PhaseConfig(**config_data)
+                for name, config_data in data["phases"].items()
+            }
 
         custom = [PhaseConfig(**c) for c in data.get("custom_phases", [])]
 
         return cls(phases=phases, custom_phases=custom)
 
     def to_dict(self) -> Dict[str, Any]:
+        def full(c: PhaseConfig) -> Dict[str, float]:
+            # Phase boundaries are part of the schedule: keep them for from_dict().
+            return {**c.to_dict(), "start_ratio": c.start_ratio, "end_ratio": c.end_ratio}
+
         return {
-            "phases": {k.value: v.to_dict() for k, v in self.phases.items()},
-            "custom_phases": [c.to_dict() for c in self.custom_phases],
+            "phases": {k.value: full(v) for k, v in self.phases.items()},
+            "custom_phases": [full(c) for c in self.custom_phases],
         }
 
     @classmethod
     def linear_decay(cls, start: Dict[str, float], end: Dict[str, float]) -> "AttentionSchedule":
-        """Create schedule with linear interpolation between start and end."""
+        """Two-phase schedule: ``start`` for the first half, ``end`` for the second.
+
+        Despite the name the change is a step at 0.5, not an interpolation.
+        """
         phases = {}
         if start:
             early = PhaseConfig(**start)

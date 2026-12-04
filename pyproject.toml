@@ -9,22 +9,24 @@ description = "Attention control for MiniMax H3 to reduce hallucination, identit
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
+# ComfyUI (the main target) brings torch; the Diffusers install path
+# (H3AttentionController.install) needs the Diffusers MiniMax H3 pipeline,
+# whose text encoder and loaders need transformers.
 dependencies = [
     "torch>=2.4.0",
+]
+
+[project.optional-dependencies]
+diffusers = [
     "diffusers>=0.41.0",
     "transformers>=5.0.0",
     "accelerate>=0.31.0",
 ]
-
-[project.optional-dependencies]
 dev = [
     "pytest>=7.0",
     "pytest-cov",
     "ruff",
     "mypy",
-]
-sage = [
-    "sageattention>=0.1.0",
 ]
 
 [project.urls]
@@ -40,11 +42,20 @@ line-length = 100
 target-version = "py310"
 lint.select = ["E", "F", "I", "W", "UP", "B", "C4", "ARG", "PTH", "T20", "SIM", "RET"]
 
+[tool.ruff.lint.per-file-ignores]
+# command-line scripts report on stdout
+"tools/*" = ["T201"]
+"examples/*" = ["T201"]
+
 [tool.mypy]
 python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "slow: needs a CUDA GPU and the MiniMax H3 weights (run with --run-slow)",
+]

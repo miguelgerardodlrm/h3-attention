@@ -15,12 +15,15 @@ These run WITHOUT ComfyUI installed: they reproduce the exact contract of
 * step/schedule update from sampler sigmas.
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from h3_attention import (
     AttentionControlConfig,
+    AttentionSchedule,
     H3AttentionController,
     SCHEDULE_PRESETS,
     install_comfyui,
@@ -56,8 +59,9 @@ class FakeLayout:
                 for r in range(a, b):
                     pos[r, 0] = ((r - a) // vpf) * 1.6
             elif kind == "audio":
+                # channel-major stereo like ComfyUI/Diffusers: ch0 t0..4, then ch1 t0..4
                 for r in range(a, b):
-                    pos[r, 0] = (r - a) // 2
+                    pos[r, 0] = (r - a) % 5
         self.position_ids = pos
 
 
@@ -135,7 +139,15 @@ def dit_patches(patcher):
     return patcher.model_options["transformer_options"]["patches_replace"]["dit"]
 
 
-def run_block(patcher, controller, block_index: int = 0, seq_len: int = 100, bad_layout=False):
+def run_block(
+    patcher,
+    controller,
+    block_index: int = 0,
+    seq_len: int = 100,
+    bad_layout=False,
+    sigma: float = 0.75,
+    sample_sigmas=(1.0, 0.5, 0.0),
+):
     """Mimics comfy/ldm/minimax/model.py `_forward` for one block."""
     layout = FakeLayout(seq_len=seq_len)
     if bad_layout:
@@ -159,8 +171,8 @@ def run_block(patcher, controller, block_index: int = 0, seq_len: int = 100, bad
     block = blocks[block_index]
     topts = {
         "block_index": block_index,
-        "sigmas": torch.tensor(0.75),
-        "sample_sigmas": torch.tensor([1.0, 0.5, 0.0]),
+        "sigmas": torch.tensor(sigma),
+        "sample_sigmas": torch.tensor(sample_sigmas),
     }
 
     def block_wrap(args):
@@ -344,6 +356,46 @@ def test_step_update_from_sigmas_and_schedule():
     assert abs(controller.config.reference_strength - 0.3) < 1e-6
 
 
+# Early and middle phases set every strength to 0; the late phase turns the
+# reference mechanism back on.
+OFF_THEN_ON = AttentionSchedule.three_phase(early={}, middle={}, late={"reference_strength": 0.4})
+FOUR_STEPS = (1.0, 0.75, 0.5, 0.25, 0.0)
+
+
+def test_schedule_turns_control_back_on_after_a_zero_phase():
+    controller = H3AttentionController(
+        config=AttentionControlConfig(reference_strength=0.9), schedule=OFF_THEN_ON
+    )
+    patched, _ = install_with_prev(controller)
+
+    _, _, block = run_block(patched, controller, sigma=1.0, sample_sigmas=FOUR_STEPS)
+    assert controller.config.is_active is False  # early phase: all strengths 0
+    assert block.attn.native_calls == 1  # delegated to the native attention
+
+    _, _, block = run_block(patched, controller, sigma=0.25, sample_sigmas=FOUR_STEPS)
+    assert controller.state.step == 3
+    assert controller.config.reference_strength == 0.4
+    assert block.attn.native_calls == 1  # controlled again: no new native call
+
+
+def test_pre_run_callback_starts_each_run_from_the_configured_strengths():
+    controller = H3AttentionController(
+        config=AttentionControlConfig(reference_strength=0.9, debug_attention=True),
+        schedule=OFF_THEN_ON,
+    )
+    patched, _ = install_with_prev(controller)
+    run_block(patched, controller, sigma=0.25, sample_sigmas=FOUR_STEPS)
+    assert controller.config.reference_strength == 0.4  # late phase value
+    assert controller.state.metrics_history  # debug metrics recorded this run
+
+    patched.callbacks["on_pre_run"]["h3_attention"](patched)
+
+    assert controller.config.reference_strength == 0.9
+    assert controller.state.metrics_history == []
+    assert controller.state.metrics_step is None
+    assert (controller.state.step, controller.state.run) == (0, 1)
+
+
 # ---------------------------------------------------------------------------
 # Bias semantics (7 mechanisms)
 # ---------------------------------------------------------------------------
@@ -372,10 +424,19 @@ def test_reference_and_prompt_bias_cells():
     assert torch.allclose(rrows[:, 40:], torch.full((5, 60), 0.25))
 
 
-def test_reference_multiplicative_mode_is_inert():
+def test_reference_multiplicative_mode_scales_reference_probability():
     p = _planner(reference_strength=0.5, reference_boost_mode="multiplicative")
-    rows = p.rows(40, 45, torch.device("cpu"), torch.float32)
-    assert float(rows[:, 5:15].abs().max()) == 0.0
+    rows = p.rows(40, 45, torch.device("cpu"), torch.float32)  # video rows
+    assert torch.allclose(rows[:, 5:25], torch.full((5, 20), math.log(1.5)))
+    rrows = p.rows(5, 10, torch.device("cpu"), torch.float32)  # refA -> video
+    assert torch.allclose(rrows[:, 40:], torch.full((5, 60), math.log(1.25)))
+    arows = p.rows(30, 35, torch.device("cpu"), torch.float32)  # audio -> ref audio
+    assert torch.allclose(arows[:, 25:30], torch.full((5, 5), math.log(1.4)))
+
+    # Before renormalization every reference key gets 1.5x its probability.
+    logits = torch.randn(5, 100, generator=torch.Generator().manual_seed(0))
+    ratio = (logits + rows).softmax(-1) / logits.softmax(-1)
+    assert torch.allclose(ratio[:, 5:25] / ratio[:, :1], torch.full((5, 20), 1.5), atol=1e-5)
 
 
 def test_subject_separation_penalizes_cross_ref():
@@ -423,14 +484,23 @@ def test_temporal_strict_is_constant():
     assert torch.allclose(rows[0:10, 50:60], torch.full((10, 10), 0.4), atol=1e-5)
 
 
+def test_audio_frames_follow_rotary_time():
+    p = _planner()
+    # channel-major rows 30..39: both stereo channels cover audio frames 0..4
+    assert p.aframe.tolist() == [0, 1, 2, 3, 4, 0, 1, 2, 3, 4]
+    assert (p.audio_t, p.latent_t) == (5, 6)
+    assert p.vframe.tolist() == [f for f in range(6) for _ in range(10)]
+
+
 def test_audio_video_sync_pairs_frames():
     p = _planner(audio_strength=0.5, audio_video_sync=True)
-    # audio rows 30..39 (2 rows/frame => frames 0,0,1,1,2,2,3,3,4,4)
     rows = p.rows(30, 40, torch.device("cpu"), torch.float32)
-    # audio frames 0/1 map near video frames 0/1 -> video frame 0 columns match
-    assert torch.allclose(rows[0:4, 40:50], torch.full((4, 10), 0.5), atol=1e-5)
+    # audio frames 0/1 of both channels map near video frames 0/1 -> video frame 0 columns match
+    for r in (0, 1, 5, 6):
+        assert torch.allclose(rows[r, 40:50], torch.full((10,), 0.5), atol=1e-5)
     # audio frame 2 maps to video ~frame 2 -> no match with video frame 0
-    assert float(rows[4, 40:50].abs().max()) == 0.0
+    for r in (2, 7):
+        assert float(rows[r, 40:50].abs().max()) == 0.0
     # audio -> ref_audio += 0.7 * 0.5 (from mechanism 6)
     assert torch.allclose(rows[:, 25:30], torch.full((10, 5), 0.35), atol=1e-5)
 

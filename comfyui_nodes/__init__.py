@@ -6,8 +6,8 @@ Provides three custom nodes:
 2. H3AttentionSettingsNode - Configuration presets and parameters
 3. H3AttentionDebugNode - Metrics visualization and logging
 
-The classes live in their dedicated modules (also referenced by the package's
-entry points); this package __init__ only aggregates the registration maps.
+The classes live in their dedicated modules; this package __init__ holds the
+registration maps that the repository root exposes to ComfyUI.
 """
 
 try:
